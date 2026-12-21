@@ -422,6 +422,13 @@ async function callDeepSeek({
   }
   return { reasoning: S, content: E, usage: B, finishReason: f, toolCalls: W.filter(Boolean) };
 }
+/* The one rule for "does this message go on the wire". The request builder
+   and the send-cost forecast must share it, or the forecast counts the
+   display-only cost footers that never leave the browser and drifts upward
+   with every turn. */
+function isWireMessage(x) {
+  return !x.error && !x.display && typeof x.content === "string" && !/^\*\*Cost of that turn\*\*/.test(x.content);
+}
 function InlineText({ text: e }) {
   const t = [];
   let n = e,
@@ -1373,7 +1380,7 @@ ${z.text}`,
           },
         ],
         F = h
-          .filter((U) => !U.error && !U.display && !/^\*\*Cost of that turn\*\*/.test(String(U.content || "")))
+          .filter((U) => isWireMessage(U))
           .flatMap((U) =>
             U.role === "tool"
               ? [{ role: "tool", tool_call_id: U.toolCallId, content: U.content }]
@@ -2581,7 +2588,7 @@ ${z.text}`,
     estimateSend = () => {
       const est = (chars) => Math.ceil(chars / 4);
       const system = est((CHEATSHEET || "").length + (MCP_CONTRACT_TEXT || "").length + 800);
-      const history = m.filter((x2) => !x2.error && typeof x2.content === "string").reduce((a, x2) => a + est(x2.content.length), 0);
+      const history = m.filter((x2) => isWireMessage(x2)).reduce((a, x2) => a + est(x2.content.length), 0);
       const draft = est((S || "").length);
       const attached = files.reduce((a, f) => a + (f.tokens || 0), 0);
       const pictures = files.filter((f) => f.kind === "image").length * 1024;

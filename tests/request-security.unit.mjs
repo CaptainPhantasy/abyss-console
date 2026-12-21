@@ -63,7 +63,7 @@ test('project search reports file lines and states result caps', async () => {
   let asked;
   const ctx = vm.createContext({ URL, encodeURIComponent, project: { root: '/fixture project' }, HELPER_URL: 'http://127.0.0.1:8793',
     fetch: async (url) => { asked = url; return { json: async () => ({ count: 200, hits: Array.from({ length: 200 }, (_, i) => ({ path: '/fixture/total.js', line: i + 1, text: 'export const total = 0;' })) }) }; } });
-  vm.runInContext('const ' + source.trim().replace(/,$/, ';') + '\nglobalThis.search = searchProjectText;', ctx);
+  vm.runInContext(wireRuleSource() + '\nconst ' + source.trim().replace(/,$/, ';') + '\nglobalThis.search = searchProjectText;', ctx);
   const result = await ctx.search('total', true);
   assert.equal(new URL(asked).searchParams.get('path'), '/fixture project');
   assert.match(result, /references to "total": 200/);
@@ -76,7 +76,7 @@ test('project search reports file lines and states result caps', async () => {
 test('request history excludes current and legacy cost footers while keeping tool results', () => {
   const source = app.slice(app.indexOf('Tn = (h, z) =>'), app.indexOf('    sendMessage = async'));
   const ctx = vm.createContext({ i: { pinned: [] }, CHEATSHEET: '', MCP_CONTRACT_TEXT: '', todayIndiana: () => '2026-09-17', u: { verified: 'fixture' }, gitStatus: null, task: null });
-  vm.runInContext('const ' + source.trim().replace(/,$/, ';') + '\nglobalThis.build = Tn;', ctx);
+  vm.runInContext(wireRuleSource() + '\nconst ' + source.trim().replace(/,$/, ';') + '\nglobalThis.build = Tn;', ctx);
   const messages = ctx.build([
     { role: 'assistant', content: 'normal answer' },
     { role: 'assistant', content: 'display-only text', display: true },
@@ -92,10 +92,26 @@ test('request history excludes current and legacy cost footers while keeping too
   const gctx = vm.createContext({ i: { pinned: [] }, CHEATSHEET: '', MCP_CONTRACT_TEXT: '', todayIndiana: () => '2026-09-17', u: { verified: 'fixture' },
     gitStatus: { ok: true, branch: 'main', head: 'abc1234', clean: false, changed: [{ xy: ' M', path: 'src/wip.js' }] },
     task: { goal: 'fixture goal', steps: [{ text: 'one', done: true }, { text: 'two', done: false }] } });
-  vm.runInContext('const ' + source.trim().replace(/,$/, ';') + '\nglobalThis.build = Tn;', gctx);
+  vm.runInContext(wireRuleSource() + '\nconst ' + source.trim().replace(/,$/, ';') + '\nglobalThis.build = Tn;', gctx);
   const gmessages = gctx.build([{ role: 'user', content: 'what changed?' }], 'what changed?');
   assert.match(String(gmessages[0].content), /## GIT: branch main at abc1234 · 1 uncommitted change: src\/wip\.js/);
   assert.match(String(gmessages[0].content), /## TASK: fixture goal\n- \[x\] one\n- \[ \] two/);
+});
+
+function wireRuleSource() {
+  return app.slice(app.indexOf('function isWireMessage('), app.indexOf('function InlineText('));
+}
+
+test('send-cost forecast counts only what the request builder puts on the wire', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(wireRuleSource() + '\nglobalThis.rule = isWireMessage;', ctx);
+  assert.equal(ctx.rule({ role: 'assistant', content: 'normal answer' }), true);
+  assert.equal(ctx.rule({ role: 'assistant', content: '**Cost of that turn** forecast $0.01 (1,200 tokens in)' }), false);
+  assert.equal(ctx.rule({ role: 'assistant', content: 'display-only text', display: true }), false);
+  assert.equal(ctx.rule({ role: 'assistant', content: 'failed turn', error: true }), false);
+  assert.equal(ctx.rule({ role: 'tool', content: { structured: true } }), false);
+  const forecast = app.slice(app.indexOf('estimateSend = () =>'), app.indexOf('estimateSend = () =>') + 1200);
+  assert.match(forecast, /m\.filter\(\(x2\) => isWireMessage\(x2\)\)/, 'the history estimate must use the shared wire rule');
 });
 
 test('file proposals accept the taught heading and legacy filename but reject ordinary bold prose', () => {
