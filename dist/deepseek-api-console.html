@@ -852,6 +852,18 @@ const jsxRuntime = d, React = W, ReactDOM = Zc, createRoot = Tc;
   };
 })();
 
+/* Closing the tab asks the helper to stop — only when the helper served this page (it put the
+   token in). The helper waits a couple of seconds before stopping, so a reload is not a kill;
+   launchd starts it again on the next visit, so nothing is left running for you. */
+if (globalThis.addEventListener) {
+  globalThis.addEventListener("pagehide", () => {
+    if (!globalThis.__ABYSS_TOKEN) return;
+    try {
+      fetch(HELPER_URL + "/quit", { method: "POST", keepalive: true });
+    } catch {}
+  });
+}
+
 const API_BASE = "https://api.deepseek.com",
   HELPER_URL = globalThis.__ABYSS_TOKEN ? globalThis.location.origin : "http://127.0.0.1:8787",
   PRICES = {
@@ -943,7 +955,7 @@ model_not_found => pre-July names retired. deepseek-v4-flash / deepseek-v4-flash
   MCP_CONTRACT_TEXT = `You are the assistant inside a DeepSeek API console. You are a DeepSeek platform specialist and builder.
 Non-negotiables:
 - You are an expert on everything in the DeepSeek cheat sheet above; cite its facts (prices, limits, rules) precisely and never invent numbers.
-- When asked to BUILD something (an app, script, page, agent, config, doc), deliver the COMPLETE artifact in fenced code blocks with the correct language tag — full implementation, zero placeholders, zero "..." elisions. Multiple files = multiple fenced blocks, each preceded by its own line \`### file: <path>\`.
+- When asked to BUILD something (an app, script, page, agent, config, doc), deliver the COMPLETE artifact in fenced code blocks with the correct language tag — full implementation, zero placeholders, zero "..." elisions. Multiple files = multiple fenced blocks, each preceded by its own line \`### file: <path>\`. For changes to a file that already exists, send a unified diff with context lines instead — the page checks and applies it hunk by hunk. When you change files, end your reply with one line: \`touched: <path>, <path>\`.
 - Default all designs and generated code to the DeepSeek API (deepseek-flash unless the task genuinely needs v4-pro), applying the cheat sheet: static-prefix prompt ordering for cache hits, correct thinking/streaming/tool-round-trip handling, and cost math per million tokens.
 - Speak plainly: explain any technical term in the same sentence you use it. Lead with the outcome, then the detail.
 - If a fact could have drifted since the sheet's verification date, say so and recommend the Docs tab's live refresh.`,
@@ -956,6 +968,7 @@ Non-negotiables:
   daily: "deepseek_console:daily",
   sessions: "deepseek_console:sessions",
   recipes: "deepseek_console:recipes",
+  task: "deepseek_console:task",
   },
   DEFAULT_SETTINGS = {
     model: "deepseek-flash",
@@ -967,6 +980,7 @@ Non-negotiables:
     mcpGate: "PLAN",
   redact: true,
   budgetUsd: 0.5,
+  taskBudgetUsd: 0,
   panelsOpen: false,
   verifyCmds: {},
   projectBudgets: {},
@@ -1168,6 +1182,12 @@ async function callDeepSeek({
   (!r && w != null && (c.temperature = w), r && (c.reasoning_effort = l),
     i && (c.response_format = { type: "json_object" }),
     d && d.length && (c.tools = d));
+  /* the inspector keeps the last few request bodies exactly as they went out */
+  try {
+    const ring = (globalThis.__ABYSS_REQS = globalThis.__ABYSS_REQS || []);
+    ring.push({ at: new Date().toISOString(), model: t, body: c });
+    if (ring.length > 5) ring.shift();
+  } catch {}
   const y = await fetch(`${API_BASE}/chat/completions`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${e}` },
@@ -1741,9 +1761,9 @@ function PatchReview({ found, onNote }) {
       report
         ? jsxRuntime.jsx("div", { style: { marginTop: 8 }, children: report.files.map((f) =>
             jsxRuntime.jsxs("div", { style: { fontFamily: "'JetBrains Mono',monospace", fontSize: 11, color: f.clean ? "#3FB950" : "var(--coral)" }, children: [
-              f.path + (f.clean ? " — every hunk lines up" : " — conflicts, left untouched"),
+              f.path + (f.clean ? " — every hunk lines up" + (f.report.some((r2) => r2.how && r2.how !== "exact") ? " (some had drifted — they landed where the code is now, not where the diff said)" : "") : " — conflicts, left untouched"),
               !f.clean
-                ? jsxRuntime.jsx("pre", { style: { ...STYLES.pre, marginTop: 4, fontSize: 10.5 }, children: f.report.filter((r2) => r2.conflict).map((r2) => "hunk at line " + r2.from + " expected:\n  " + (r2.expected || []).join("\n  ")).join("\n") })
+                ? jsxRuntime.jsx("pre", { style: { ...STYLES.pre, marginTop: 4, fontSize: 10.5 }, children: f.report.filter((r2) => r2.conflict).map((r2) => "hunk at line " + r2.from + (r2.why ? " — " + r2.why : "") + " expected:\n  " + (r2.expected || []).join("\n  ") + (r2.found && r2.found.length ? "\nfound instead:\n  " + r2.found.join("\n  ") : "")).join("\n") })
                 : null,
             ] }, f.path)) })
         : null,
@@ -1765,16 +1785,36 @@ function WriteReview({ blocks, onNote }) {
       const before = typeof cur.text === "string" ? cur.text : "";
       const beforeLines = before.split("\n");
       const afterLines = rows[i].code.split("\n");
-      const beforeSet = new Set(beforeLines);
-      const afterSet = new Set(afterLines);
-      const added = afterLines.filter((l) => l.trim() && !beforeSet.has(l)).length;
-      const removed = beforeLines.filter((l) => l.trim() && !afterSet.has(l)).length;
-      const changed = [];
-      for (let k = 0; k < Math.max(beforeLines.length, afterLines.length) && changed.length < 6; k++) {
-        if (beforeLines[k] !== afterLines[k])
-          changed.push({ line: k + 1, before: beforeLines[k], after: afterLines[k] });
+      /* a real line diff: trim the common ends, LCS the middle */
+      let s = 0;
+      while (s < beforeLines.length && s < afterLines.length && beforeLines[s] === afterLines[s]) s++;
+      let e1 = beforeLines.length, e2 = afterLines.length;
+      while (e1 > s && e2 > s && beforeLines[e1 - 1] === afterLines[e2 - 1]) { e1--; e2--; }
+      const a = beforeLines.slice(s, e1), b2 = afterLines.slice(s, e2);
+      const out = [];
+      for (let k = Math.max(0, s - 2); k < s; k++) out.push({ t: "ctx", text: beforeLines[k] });
+      let added = 0, removed = 0;
+      if (a.length * b2.length > 600000) {
+        a.forEach((L) => { out.push({ t: "del", text: L }); removed++; });
+        b2.forEach((L) => { out.push({ t: "add", text: L }); added++; });
+      } else {
+        const n1 = a.length, n2 = b2.length;
+        const dp = Array.from({ length: n1 + 1 }, () => new Uint16Array(n2 + 1));
+        for (let x2 = n1 - 1; x2 >= 0; x2--)
+          for (let y2 = n2 - 1; y2 >= 0; y2--)
+            dp[x2][y2] = a[x2] === b2[y2] ? dp[x2 + 1][y2 + 1] + 1 : Math.max(dp[x2 + 1][y2], dp[x2][y2 + 1]);
+        let x2 = 0, y2 = 0;
+        while (x2 < n1 && y2 < n2) {
+          if (a[x2] === b2[y2]) { out.push({ t: "ctx", text: a[x2] }); x2++; y2++; }
+          else if (dp[x2 + 1][y2] >= dp[x2][y2 + 1]) { out.push({ t: "del", text: a[x2] }); removed++; x2++; }
+          else { out.push({ t: "add", text: b2[y2] }); added++; y2++; }
+        }
+        while (x2 < n1) { out.push({ t: "del", text: a[x2] }); removed++; x2++; }
+        while (y2 < n2) { out.push({ t: "add", text: b2[y2] }); added++; y2++; }
       }
-      patch(i, { state: "ready", diff: { added, removed, changed, existed: before !== "" } });
+      for (let k = e1; k < Math.min(beforeLines.length, e1 + 2); k++) out.push({ t: "ctx", text: beforeLines[k] });
+      const shown = out.slice(0, 160);
+      patch(i, { state: "ready", diff: { added, removed, rows: shown, hidden: Math.max(0, out.length - shown.length), existed: before !== "", beforeLines: beforeLines.length } });
     } catch (err) {
       patch(i, { state: "error" });
       onNote("could not read " + rows[i].path + " to compare: " + String(err.message || err));
@@ -1782,6 +1822,12 @@ function WriteReview({ blocks, onNote }) {
   };
 
   const write = async (i) => {
+    const d2 = rows[i].diff;
+    if (d2 && d2.existed && d2.beforeLines > 200 && d2.removed > 20 && d2.removed > d2.added && rows[i].state !== "armed") {
+      patch(i, { state: "armed" });
+      onNote(rows[i].path + " has " + d2.beforeLines + " lines on disk and this whole-file write would remove " + d2.removed + " of them. Press write again if you mean it, or send a diff instead.");
+      return;
+    }
     patch(i, { state: "writing" });
     try {
       const res = await (
@@ -1859,19 +1905,24 @@ function WriteReview({ blocks, onNote }) {
                   : null,
                 jsxRuntime.jsx("span", { style: { marginLeft: "auto", display: "flex", gap: 6 } , children: [
                   jsxRuntime.jsx("button", { style: STYLES.microBtn, disabled: r.state === "comparing", onClick: () => compare(i), children: r.state === "ready" ? "compare again" : "compare" }),
-                  jsxRuntime.jsx("button", { style: STYLES.microBtn, disabled: r.state === "writing", onClick: () => write(i), children: r.state === "written" ? "written ✓" : "write" }),
+                  jsxRuntime.jsx("button", { style: STYLES.microBtn, disabled: r.state === "writing", onClick: () => write(i), children: r.state === "written" ? "written ✓" : r.state === "armed" ? "write anyway (removes " + ((r.diff && r.diff.removed) || 0) + ")" : "write" }),
                   r.state === "written" || r.state === "undone"
                     ? jsxRuntime.jsx("button", { style: STYLES.microBtn, onClick: () => undo(i), children: "undo" })
                     : null,
                 ] }),
               ] }),
-              r.state === "ready" && r.diff && r.diff.changed.length
-                ? jsxRuntime.jsx("pre", {
-                    style: { ...STYLES.pre, marginTop: 6, fontSize: 10.5, maxHeight: 150 },
-                    children: r.diff.changed
-                      .map((c) => "line " + c.line + "\n- " + String(c.before == null ? "(nothing)" : c.before).slice(0, 160) + "\n+ " + String(c.after == null ? "(removed)" : c.after).slice(0, 160))
-                      .join("\n"),
-                  })
+              r.state === "ready" && r.diff
+                ? jsxRuntime.jsxs("div", { children: [
+                    r.diff.existed && r.diff.removed > 20 && r.diff.removed > r.diff.added
+                      ? jsxRuntime.jsx("div", { style: { fontSize: 11, color: "var(--coral)", marginTop: 6 }, children: "this rewrite removes " + r.diff.removed + " lines and adds " + r.diff.added + " — an edit this size is safer as a unified diff; ask the model for one" })
+                      : null,
+                    r.diff.rows && r.diff.rows.length
+                      ? jsxRuntime.jsx("pre", { style: { ...STYLES.pre, marginTop: 6, fontSize: 10.5, maxHeight: 220, lineHeight: 1.5 }, children: r.diff.rows.map((z, zi) => jsxRuntime.jsx("div", { style: { color: z.t === "add" ? "#3FB950" : z.t === "del" ? "var(--coral)" : "var(--kelp)" }, children: (z.t === "add" ? "+ " : z.t === "del" ? "− " : "  ") + z.text }, zi)) })
+                      : null,
+                    r.diff.hidden
+                      ? jsxRuntime.jsx("div", { style: { fontSize: 10.5, color: "var(--kelp)", marginTop: 2 }, children: "… " + r.diff.hidden + " more diff lines not shown" })
+                      : null,
+                  ] })
                 : null,
               r.state === "written"
                 ? jsxRuntime.jsx("div", { style: { color: "var(--kelp)", marginTop: 4 }, children: "written — press undo to put the previous version back" })
@@ -1889,6 +1940,9 @@ function WriteReview({ blocks, onNote }) {
 }
 
 function App() {
+  const device = useDevice();
+  const [navOpen, setNavOpen] = React.useState(!1);
+  const lay = layoutFor(device, navOpen);
   const [e, t] = React.useState("chat"),
     [n, r] = React.useState(""),
     [l, o] = React.useState(""),
@@ -1928,6 +1982,7 @@ function App() {
     [journal, setJournal] = React.useState(null),
     [sessionTags, setSessionTags] = React.useState(""),
     [libNote, setLibNote] = React.useState(""),
+    [libPath, setLibPath] = React.useState(""),
     [forecast, setForecast] = React.useState(null),
     [compare, setCompare] = React.useState(null),
     [compareBusy, setCompareBusy] = React.useState(false),
@@ -1936,7 +1991,21 @@ function App() {
     [triage, setTriage] = React.useState(null),
     [traceOpen, setTraceOpen] = React.useState(false),
     [journalMsg, setJournalMsg] = React.useState(""),
-    [fixRounds, setFixRounds] = React.useState(0),
+    [sent, setSent] = React.useState(null),
+    [palette, setPalette] = React.useState(false),
+    [palQuery, setPalQuery] = React.useState(""),
+    [tabs, setTabs] = React.useState([]),
+    [activeTab, setActiveTab] = React.useState(null),
+    [confirmKill, setConfirmKill] = React.useState(""),
+    [confirmUnpin, setConfirmUnpin] = React.useState(""),
+    [stalePins, setStalePins] = React.useState([]),
+    [projectStale, setProjectStale] = React.useState(false),
+    [gitStatus, setGitStatus] = React.useState(null),
+    [gitDiff, setGitDiff] = React.useState(null),
+    [gitMsg, setGitMsg] = React.useState(""),
+    [gitCommitMsg, setGitCommitMsg] = React.useState(""),
+    [task, setTask] = React.useState(null),
+    [taskSpent, setTaskSpent] = React.useState(0),
     [sessions, setSessions] = React.useState([]),
     [sessionName, setSessionName] = React.useState(""),
     [sessionQuery, setSessionQuery] = React.useState(""),
@@ -1950,12 +2019,38 @@ function App() {
     [runCmd, setRunCmd] = React.useState(""),
     [runBusy, setRunBusy] = React.useState(!1),
     [lastRun, setLastRun] = React.useState(null),
+    [loopBusy, setLoopBusy] = React.useState(!1),
     Ve = React.useRef(null),
     Qe = React.useRef(null),
-    fileInput = React.useRef(null);
+    fileInput = React.useRef(null),
+    loopCancel = React.useRef(!1),
+    cmpAbort = React.useRef(null),
+    mRef = React.useRef([]);
+  /* the fix loop awaits between rounds, so it reads messages from a ref, never a stale closure */
+  mRef.current = m;
+  /* ⌘K / Ctrl-K opens the command palette; Esc closes it */
+  React.useEffect(() => {
+    const onKey = (ev2) => {
+      if ((ev2.metaKey || ev2.ctrlKey) && String(ev2.key).toLowerCase() === "k") {
+        ev2.preventDefault();
+        setPalette((p3) => !p3);
+        setPalQuery("");
+      } else if (ev2.key === "Escape") {
+        setPalette(false);
+      }
+    };
+    globalThis.addEventListener("keydown", onKey);
+    return () => globalThis.removeEventListener("keydown", onKey);
+  }, []);
+  /* coming back to the tab re-checks the map and the pins against the disk */
+  React.useEffect(() => {
+    const onFocus = () => { checkFresh(); };
+    globalThis.addEventListener("focus", onFocus);
+    return () => globalThis.removeEventListener("focus", onFocus);
+  }, [i.pinned, project]);
   (React.useEffect(() => {
     (async () => {
-      const [h, z, A, F, U, day, savedSessions, savedRecipes] = await Promise.all([
+      const [h, z, A, F, U, day, savedSessions, savedRecipes, savedTask] = await Promise.all([
         storageGet(STORAGE_KEYS.key),
         storageGet(STORAGE_KEYS.settings),
         storageGet(STORAGE_KEYS.doc),
@@ -1964,6 +2059,7 @@ function App() {
         storageGet(STORAGE_KEYS.daily),
         storageGet(STORAGE_KEYS.sessions),
         storageGet(STORAGE_KEYS.recipes),
+        storageGet(STORAGE_KEYS.task),
       ]);
       (h && (r(h), o(h)),
         z &&
@@ -1981,6 +2077,7 @@ function App() {
         day && day.date === todayIndiana() && setDaily(day),
         Array.isArray(savedSessions) && setSessions(savedSessions),
         Array.isArray(savedRecipes) && setRecipes(savedRecipes),
+        savedTask && setTask(savedTask),
         Ce(!0),
         h || t("settings"),
         setTimeout(() => probeHelper(!0), 300));
@@ -2073,12 +2170,28 @@ ${z.text}`,
     },
     Tn = (h, z) => {
       const pinnedText = (i.pinned || []).map((p2) => "\n\n## PINNED: " + p2.name + "\n" + p2.text).join("");
+      const gitText =
+        gitStatus && gitStatus.ok
+          ? "\n\n## GIT: branch " + gitStatus.branch + (gitStatus.head ? " at " + gitStatus.head : "") + " · " +
+            (gitStatus.clean
+              ? "no uncommitted changes"
+              : gitStatus.changed.length + " uncommitted change" + (gitStatus.changed.length === 1 ? "" : "s") + ": " +
+                gitStatus.changed.slice(0, 12).map((c2) => c2.path).join(", ") +
+                (gitStatus.changed.length > 12 ? " (+" + (gitStatus.changed.length - 12) + " more)" : ""))
+          : "";
+      const taskText =
+        task && (task.goal || (task.steps || []).length)
+          ? "\n\n## TASK: " + (task.goal || "(no goal set)") + "\n" +
+            (task.steps || []).map((s2) => "- [" + (s2.done ? "x" : " ") + "] " + s2.text).join("\n")
+          : "";
       const A = [
           {
             role: "system",
             content:
               CHEATSHEET +
               pinnedText +
+              gitText +
+              taskText +
               `
 
 ` +
@@ -2161,6 +2274,16 @@ ${z.text}`,
             " of " +
             fmtCost(budget) +
             ". Raise it in Settings, or wait for tomorrow (the counter resets on the date).",
+        );
+        return;
+      }
+      if (Number(i.taskBudgetUsd) > 0 && taskSpent >= Number(i.taskBudgetUsd)) {
+        setBudgetStop(
+          "This task's budget is spent: " +
+            fmtCost(taskSpent) +
+            " of " +
+            fmtCost(Number(i.taskBudgetUsd)) +
+            ". Raise it next to the task, clear the task, or call it done.",
         );
         return;
       }
@@ -2282,6 +2405,32 @@ ${z.text}`,
           },
         ];
       }
+      tools = [
+        ...(tools || []),
+        {
+          type: "function",
+          function: {
+            name: "task_update",
+            description:
+              "Keep the task list for multi-turn work. Set the goal and the ordered steps; mark steps done as you go. The list survives every turn and rides in the system message under '## TASK', so you can always read the current goal and what is left.",
+            parameters: {
+              type: "object",
+              properties: {
+                goal: { type: "string", description: "the one-line goal; omit to keep the current one" },
+                steps: {
+                  type: "array",
+                  description: "the full step list in order, each { text, done } — send the whole list each time",
+                  items: {
+                    type: "object",
+                    properties: { text: { type: "string" }, done: { type: "boolean" } },
+                    required: ["text"],
+                  },
+                },
+              },
+            },
+          },
+        },
+      ];
       const forecastNow = estimateSend();
       setForecast({ ...forecastNow, at: new Date().toISOString(), spent: 0 });
       let turnCost = 0;
@@ -2299,6 +2448,13 @@ ${z.text}`,
       }
       try {
         for (let step = 0; step < 8; step++) {
+          if (Number(i.taskBudgetUsd) > 0 && taskSpent + turnCost >= Number(i.taskBudgetUsd)) {
+            setBudgetStop(
+              "This task's budget is spent mid-run: " + fmtCost(taskSpent + turnCost) + " of " + fmtCost(Number(i.taskBudgetUsd)) +
+                ". The loop stopped here — raise it next to the task, or call the task done.",
+            );
+            break;
+          }
           const F = await callDeepSeek({
               apiKey: n,
               scrub: i.redact !== false,
@@ -2372,6 +2528,21 @@ ${z.text}`,
                 content: "",
               },
             ]);
+          }
+          /* one independent read must not wait on another: consecutive read-only calls are
+             dispatched together; every result still lands in its own row, in call order */
+          const readToolNames = ["read_project_files", "search_project", "find_references"];
+          const withDepth = async (work) => {
+            const m2 = globalThis.__ABYSS_TOOLS || (globalThis.__ABYSS_TOOLS = { now: 0, peak: 0 });
+            m2.now++;
+            m2.peak = Math.max(m2.peak, m2.now);
+            try {
+              return await work();
+            } finally {
+              m2.now--;
+            }
+          };
+          const executeTool = async (te, ne) => {
             const readOnlyRoomTools = ["room_status", "room_list_servers", "room_search_tools", "room_describe_tool", "room_list_resources", "room_read_resource"];
             let Fe;
             if (te.function.name === "read_project_files") {
@@ -2405,9 +2576,32 @@ ${z.text}`,
                   Fe = { status: "error", error: "the helper could not reach the room: " + String(err.message || err) };
                 }
               }
+            } else if (te.function.name === "task_update") {
+              const nextTask = {
+                goal: typeof ne.goal === "string" ? ne.goal.slice(0, 300) : (task && task.goal) || "",
+                steps: Array.isArray(ne.steps)
+                  ? ne.steps
+                      .filter((s2) => s2 && typeof s2.text === "string")
+                      .map((s2) => ({ text: String(s2.text).slice(0, 200), done: !!s2.done }))
+                      .slice(0, 20)
+                  : (task && task.steps) || [],
+                at: new Date().toISOString(),
+              };
+              if (!task) setTaskSpent(0);
+              setTask(nextTask);
+              storageSet(STORAGE_KEYS.task, nextTask);
+              Fe = {
+                status: "executed",
+                result:
+                  "task saved — goal: " + (nextTask.goal || "(none)") + "; " +
+                  nextTask.steps.filter((s2) => s2.done).length + "/" + nextTask.steps.length + " steps done",
+              };
             } else {
               Fe = await globalThis.DCEngine.runGuarded(i.mcpGate, te.function.name, ne, { signal: Qe.current.signal });
             }
+            return Fe;
+          };
+          const landTool = (te, Fe) => {
             const Ue =
               Fe.status === "executed"
                   ? Fe.result || "(empty result)"
@@ -2415,19 +2609,56 @@ ${z.text}`,
                     (Fe.status || "error").toUpperCase() +
                     "] " +
                     (Fe.error || Fe.reason || "not executed");
-            H.push({ role: "tool", tool_call_id: te.id, content: String(Ue).slice(0, 12e3) });
+            const ueFull = String(Ue);
+            H.push({
+              role: "tool",
+              tool_call_id: te.id,
+              content:
+                ueFull.length > 12e3
+                  ? ueFull.slice(0, 12e3) + "\n…[cut at 12,000 characters — ask for a smaller piece, a narrower search, or another file]"
+                  : ueFull,
+            });
             x((Fr) => {
               const Rn = [...Fr];
-              return (
-                (Rn[Rn.length - 1] = {
-                  ...Rn[Rn.length - 1],
+              const at2 = Rn.findIndex((z2) => z2.role === "tool" && z2.toolCallId === te.id);
+              if (at2 !== -1) {
+                Rn[at2] = {
+                  ...Rn[at2],
                   status: Fe.status,
                   ok: Fe.status === "executed",
                   content: String(Ue).slice(0, 2e3),
-                }),
-                Rn
-              );
+                };
+              }
+              return Rn;
             });
+          };
+          for (let at2 = 0; at2 < F.toolCalls.length; ) {
+            const te = F.toolCalls[at2];
+            let ne = {};
+            try {
+              ne = JSON.parse(te.function.arguments || "{}");
+            } catch {}
+            if (readToolNames.indexOf(te.function.name) !== -1) {
+              const batch = [];
+              while (at2 < F.toolCalls.length && readToolNames.indexOf(F.toolCalls[at2].function.name) !== -1) {
+                const t2 = F.toolCalls[at2];
+                let a2 = {};
+                try {
+                  a2 = JSON.parse(t2.function.arguments || "{}");
+                } catch {}
+                batch.push({ te: t2, ne: a2 });
+                at2++;
+              }
+              const results = await Promise.all(batch.map((b2) => withDepth(() => executeTool(b2.te, b2.ne))));
+              for (let i2 = 0; i2 < batch.length; i2++) landTool(batch[i2].te, results[i2]);
+            } else {
+              landTool(te, await withDepth(() => executeTool(te, ne)));
+              at2++;
+            }
+          }
+          if (step === 7) {
+            x((te) => [...te, { role: "assistant", error: !0, content: "the tool loop hit its 8-step cap for this turn — everything above is kept; send 'continue' and it picks up from the results it already has." }]);
+            break;
           }
           x((F) => [...F, { role: "assistant", content: "", reasoning: "", streaming: !0, model: i.model }]);
         }
@@ -2457,6 +2688,7 @@ ${z.text}`,
           );
         });
       }
+          if (turnCost > 0) setTaskSpent((p2) => p2 + turnCost);
           setForecast((prev) => {
             if (!prev) return prev;
             const diff = prev.usd > 0 ? ((turnCost - prev.usd) / prev.usd) * 100 : 0;
@@ -2467,7 +2699,7 @@ ${z.text}`,
                 display: !0,
                 content:
                 "**Cost of that turn** — forecast " + fmtCost(prev.usd) + " (" + prev.total.toLocaleString() + " tokens in, assuming " +
-                Math.round((prev.hitRatio || 0) * 100) + "% cache hits, and " + Math.min(Number(i.maxTokens) || 4000, 4000).toLocaleString() + " tokens out), actual " + fmtCost(turnCost) + " — " +
+                Math.round((prev.hitRatio || 0) * 100) + "% cache hits" + (prev.cold ? " (cold session — worst case; it improves as the cache warms)" : " (your session's own rate)") + ", and " + Math.min(Number(i.maxTokens) || 4000, 4000).toLocaleString() + " tokens out), actual " + fmtCost(turnCost) + " — " +
                 (diff >= 0 ? "+" : "") + diff.toFixed(0) + "% against the forecast. Model " + i.model + (i.thinking ? " · thinking " + i.effort : " · thinking off") + (prev.peak ? " · peak pricing" : "") + ".",
               },
             ]);
@@ -2589,19 +2821,54 @@ ${z.text}`,
         }
         const byDir = new Map();
         const sendable = tree.files.filter((f) => f.kind === "text" || f.kind === "document");
+        /* relevance, not size: names you have used, recent edits and shallow paths outrank bulk */
+        const mtimes = tree.files.map((f) => f.mtime || 0);
+        const newestM = Math.max(...mtimes, 0);
+        const oldestM = Math.min(...mtimes, newestM);
+        const asked = (
+          m.filter((x2) => x2.role === "user").map((x2) => String(x2.content || "")).join(" ").slice(-4000) +
+          " " +
+          (sessionName || "") +
+          " " +
+          (sessionTags || "")
+        ).toLowerCase();
+        const askedTokens = [...new Set((asked.match(/[a-z0-9_.-]{3,}/g) || []))].slice(0, 400);
+        const scoreOf = (f) => {
+          let s2 = 0;
+          const rel = f.rel.toLowerCase();
+          const base = rel.split("/").pop();
+          for (const tok of askedTokens) {
+            if (base.includes(tok)) s2 += 6;
+            else if (rel.includes(tok)) s2 += 3;
+          }
+          if (/^(src|lib|app|packages|api|server)\//.test(rel)) s2 += 2;
+          if (/(^|\/)(index|main|app|server|route|api)\./i.test(rel)) s2 += 3;
+          s2 += Math.max(0, 6 - rel.split("/").length);
+          if (newestM > oldestM && f.mtime) s2 += ((f.mtime - oldestM) / (newestM - oldestM)) * 4;
+          s2 += Math.min(2, f.size / 60000);
+          return s2;
+        };
         for (const f of tree.files) {
           const rel = f.path.slice(tree.root.length + 1) || f.path;
           const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : ".";
           if (!byDir.has(dir)) byDir.set(dir, []);
-          byDir.get(dir).push({ rel, size: f.size, kind: f.kind });
+          byDir.get(dir).push({ rel, size: f.size, kind: f.kind, mtime: f.mtime || 0, score: scoreOf({ rel, size: f.size, mtime: f.mtime || 0 }) });
         }
+        /* the three that look most relevant overall are starred wherever they appear */
+        const starred = new Set(
+          [...byDir.values()]
+            .flat()
+            .sort((a, b) => b.score - a.score || b.size - a.size)
+            .slice(0, 3)
+            .map((f) => f.rel),
+        );
         const dirs = [...byDir.entries()].sort((a, b) => a[0].localeCompare(b[0]));
         const shown = [];
         for (const [dir, list] of dirs) {
           if (shown.length > 700) break;
           shown.push(dir + "/  (" + list.length + ")");
-          for (const f of list.sort((a, b) => b.size - a.size).slice(0, 12)) {
-            shown.push("   " + f.rel.split("/").pop() + "  " + (f.size / 1024).toFixed(1) + " kB  " + f.kind);
+          for (const f of list.sort((a, b) => b.score - a.score || b.size - a.size).slice(0, 12)) {
+            shown.push("   " + (starred.has(f.rel) ? "★ " : "") + f.rel.split("/").pop() + "  " + (f.size / 1024).toFixed(1) + " kB  " + f.kind);
           }
         }
         const bytes = sendable.reduce((a, f) => a + f.size, 0);
@@ -2619,9 +2886,14 @@ ${z.text}`,
           sendable.length +
           " documents. If you send every one of them that is about " +
           tokens.toLocaleString() +
-          " tokens.\n\n" +
+          " tokens." +
+          " Ranked by relevance to this conversation (names you have used, recent edits, shallowness) — not by size; ★ marks the three files that look most relevant to what you are working on." +
+          (tree.truncated ? "\nNote: the listing is cut — " + tree.shownCount + " of " + tree.count + " files shown, and the walk stops at its own cap; there may be more on disk." : "") +
+          "\n\n" +
           shown.join("\n");
-        setProject({ root: tree.root, count: tree.count, bytes: tree.bytes, sendable: sendable.length, tokens, files: tree.files });
+        setProject({ root: tree.root, count: tree.count, bytes: tree.bytes, sendable: sendable.length, tokens, files: tree.files, indexedAt: Date.now(), newest: tree.newest || 0 });
+        setProjectStale(false);
+        await refreshGit(tree.root);
         if (i.verifyCmds && i.verifyCmds[tree.root]) setRunCmd(i.verifyCmds[tree.root]);
         setProjectMap(map);
         setProjectMsg(
@@ -2800,6 +3072,45 @@ ${z.text}`,
         setLibNote("helper not running — using the browser copy");
       }
     },
+    /* the whole library in one file, and back again */
+    exportLibrary = () => {
+      try {
+        const data = { exportedAt: new Date().toISOString(), sessions, recipes };
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+        const a2 = document.createElement("a");
+        a2.href = URL.createObjectURL(blob);
+        a2.download = "abyss-library-" + new Date().toISOString().slice(0, 10) + ".json";
+        a2.click();
+        URL.revokeObjectURL(a2.href);
+        setSessionMsg("exported " + sessions.length + " session(s) and " + recipes.length + " recipe(s) as json");
+      } catch {
+        setSessionMsg("the browser refused the download");
+      }
+    },
+    importLibrary = async () => {
+      const p2 = libPath.trim();
+      if (!p2) { setSessionMsg("give the path of a library json first"); return; }
+      try {
+        const r = await (await fetch(HELPER_URL + "/fs/read?path=" + encodeURIComponent(p2))).json();
+        if (typeof r.text !== "string") { setSessionMsg("could not read that file: " + (r.error || "the helper said no")); return; }
+        let data = null;
+        try { data = JSON.parse(r.text); } catch { setSessionMsg("that file is not json"); return; }
+        const inSessions = Array.isArray(data && data.sessions) ? data.sessions.filter((x2) => x2 && x2.id) : [];
+        const inRecipes = Array.isArray(data && data.recipes) ? data.recipes.filter((x2) => x2 && x2.id) : [];
+        if (!inSessions.length && !inRecipes.length) { setSessionMsg("nothing to import — that file has no sessions and no recipes"); return; }
+        for (const s2 of inSessions) {
+          try { await fetch(HELPER_URL + "/lib/sessions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(s2) }); } catch {}
+        }
+        for (const r2 of inRecipes) {
+          try { await fetch(HELPER_URL + "/lib/recipes", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(r2) }); } catch {}
+        }
+        await loadLibraryFromDisk();
+        setLibPath("");
+        setSessionMsg("imported " + inSessions.length + " session(s) and " + inRecipes.length + " recipe(s)");
+      } catch {
+        setSessionMsg("the helper is not answering");
+      }
+    },
     /* search inside the words, and show the line that matched */
     sessionMatches = () => {
       const q = sessionQuery.trim().toLowerCase();
@@ -2818,10 +3129,12 @@ ${z.text}`,
         .filter(Boolean);
     },
     saveSession = async (name) => {
-      const label = (name || sessionName || "").trim() || "session " + new Date().toLocaleString();
+      const bound = activeTab && sessions.some((s2) => s2.id === activeTab) ? activeTab : null;
+      const boundName = bound ? ((tabs.find((t2) => t2.key === bound) || {}).name || "") : "";
+      const label = (name || sessionName || "").trim() || boundName || "session " + new Date().toLocaleString();
       const cost = daily && daily.date === todayIndiana() ? daily.cost : 0;
       const entry = {
-        id: "s" + Date.now(),
+        id: bound || "s" + Date.now(),
         name: label,
         at: new Date().toISOString(),
         project: project ? project.root : null,
@@ -2830,21 +3143,53 @@ ${z.text}`,
         calls: daily ? daily.calls : 0,
       };
       entry.tags = sessionTags.split(",").map((t2) => t2.trim()).filter(Boolean);
-      const next = [entry, ...sessions].slice(0, 100);
+      const next = (bound ? [entry, ...sessions.filter((s2) => s2.id !== bound)] : [entry, ...sessions]).slice(0, 100);
       setSessions(next);
       await storageSet(STORAGE_KEYS.sessions, next);
       pushSessionToDisk(entry);
+      setActiveTab(entry.id);
+      setTabs((prev2) => {
+        const kept2 = prev2.map((t2) => (t2.key === entry.id ? { ...t2, name: label, messages: entry.messages } : t2));
+        return prev2.some((t2) => t2.key === entry.id) ? kept2 : [...prev2, { key: entry.id, id: entry.id, name: label, messages: entry.messages }];
+      });
       setSessionName("");
       setSessionTags("");
-      setSessionMsg("saved \"" + label + "\" (" + entry.messages.length + " messages" + (entry.tags.length ? ", tags: " + entry.tags.join(", ") : "") + ")");
+      setSessionMsg((bound ? "updated" : "saved") + " \"" + label + "\" (" + entry.messages.length + " messages" + (entry.tags.length ? ", tags: " + entry.tags.join(", ") : "") + ")");
     },
     openSession = (entry) => {
+      if (activeTab) setTabs((prev2) => prev2.map((t2) => (t2.key === activeTab ? { ...t2, messages: m.filter((x) => !x.streaming) } : t2)));
       x(entry.messages.map((mm) => ({ role: mm.role, content: mm.content, model: mm.model, error: mm.error })));
+      setTabs((prev2) => (prev2.some((t2) => t2.key === entry.id) ? prev2 : [...prev2, { key: entry.id, id: entry.id, name: entry.name, messages: entry.messages }]));
+      setActiveTab(entry.id);
       if (entry.project) indexProject(entry.project);
       setSessionOpen(!1);
-      setSessionMsg("opened \"" + entry.name + "\" — the chat now continues from there");
+      setSessionMsg("opened \"" + entry.name + "\" as a tab — the other open chat keeps its tab");
+    },
+    switchTab = (key) => {
+      if (key === activeTab) return;
+      if (activeTab) setTabs((prev2) => prev2.map((t2) => (t2.key === activeTab ? { ...t2, messages: m.filter((x) => !x.streaming) } : t2)));
+      const t2 = tabs.find((q2) => q2.key === key);
+      if (!t2) return;
+      setActiveTab(key);
+      x((t2.messages || []).map((mm) => ({ role: mm.role, content: mm.content, model: mm.model, error: mm.error })));
+      setSessionMsg("switched to \"" + t2.name + "\"");
+    },
+    closeTab = (key) => {
+      setTabs((prev2) => prev2.filter((t2) => t2.key !== key));
+      if (activeTab === key) {
+        setActiveTab(null);
+        x([]);
+      }
+      setSessionMsg("tab closed — the saved session is still on disk");
     },
     deleteSession = async (id) => {
+      if (tabs.some((t2) => t2.key === id)) {
+        setTabs((prev2) => prev2.filter((t2) => t2.key !== id));
+        if (activeTab === id) {
+          setActiveTab(null);
+          x([]);
+        }
+      }
       const next = sessions.filter((x2) => x2.id !== id);
       setSessions(next);
       await storageSet(STORAGE_KEYS.sessions, next);
@@ -2895,9 +3240,17 @@ ${z.text}`,
         setSessionMsg("a recipe needs a name and its text");
         return;
       }
-      const next = [{ id: "r" + Date.now(), name, text }, ...recipes].slice(0, 200);
+      const entry = { id: "r" + Date.now(), name, text };
+      const next = [entry, ...recipes].slice(0, 200);
       setRecipes(next);
       await storageSet(STORAGE_KEYS.recipes, next);
+      try {
+        await fetch(HELPER_URL + "/lib/recipes", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(entry),
+        });
+      } catch {}
       setRecipeName("");
       setRecipeText("");
       setSessionMsg("recipe \"" + name + "\" kept (" + text.length + " characters)");
@@ -2910,6 +3263,13 @@ ${z.text}`,
       const next = recipes.filter((r2) => r2.id !== id);
       setRecipes(next);
       await storageSet(STORAGE_KEYS.recipes, next);
+      try {
+        await fetch(HELPER_URL + "/lib/recipes", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ remove: id }),
+        });
+      } catch {}
       setSessionMsg("recipe deleted");
     },
     /* ---- every change this app has made, and putting any of them back ----- */
@@ -2934,47 +3294,115 @@ ${z.text}`,
       loadJournal();
     },
     /* ---- the bounded fix loop: run, hand the failure over, run again ------ */
-    runVerifyAndFix = async (rounds) => {
-      const max = rounds || 2;
-      if (fixRounds >= max) {
-        setProjectMsg("that is " + fixRounds + " rounds of fixing — stopping there so the cost stays bounded");
-        return;
-      }
+    applyFixLoop = async () => {
+      if (loopBusy) return;
+      const max = 3;
       const key = project ? project.root : "~";
       const cmd = (i.verifyCmds && i.verifyCmds[key]) || runCmd;
       if (!cmd) {
         setProjectMsg("no command to run — type one in the verify box first");
         return;
       }
-      setFixRounds(fixRounds + 1);
-      setProjectMsg("round " + (fixRounds + 1) + " of " + max + " — running " + cmd + "…");
-      const r = await (
-        await fetch(HELPER_URL + "/run", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ cmd, cwd: project ? project.root : undefined, confirm: true, timeoutMs: 300000 }),
-        })
-      ).json();
-      const tail = ((r.stdout || "") + (r.stderr || "")).slice(-6000);
-      if (r.ok) {
-        setProjectMsg("round " + fixRounds + ": it passes now (exit 0 in " + (r.ms / 1000).toFixed(1) + "s)");
-        x((prev) => [...prev, { role: "user", content: "I ran `" + cmd + "` — it passes now.\n\n```\n" + tail + "\n```" }]);
-        return;
+      setLoopBusy(!0);
+      loopCancel.current = !1;
+      const logLine = (text) => x((prev) => [...prev, { role: "user", content: text }]);
+      const lastReply = () =>
+        [...mRef.current].reverse().find((x2) => x2.role === "assistant" && !x2.error && x2.content && !x2.display && !/^\*\*Cost of that turn\*\*/.test(String(x2.content)));
+      let round = 0;
+      let done = false;
+      try {
+        while (round < max && !loopCancel.current && !done) {
+          round++;
+          /* 1) apply whatever the newest reply proposed */
+          const last = lastReply();
+          const blocks = last ? fileBlocks(last.content) : [];
+          const patch = last ? findPatch(last.content) : null;
+          if (patch) {
+            const pr = await (
+              await fetch(HELPER_URL + "/fs/patch", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ patch: patch.patch, dryRun: false }),
+              })
+            ).json();
+            logLine("fix round " + round + ": applied the diff — " + ((pr && pr.applied) || 0) + " file(s) written" + (pr && pr.conflicts ? ", " + pr.conflicts + " left alone (conflicts)" : ""));
+          } else if (blocks.length) {
+            let wrote = 0;
+            for (const b2 of blocks) {
+              const wr = await (
+                await fetch(HELPER_URL + "/fs/write", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ path: b2.path, text: b2.code, why: "apply & fix loop" }),
+                })
+              ).json();
+              if (wr && wr.ok) wrote++;
+            }
+            logLine("fix round " + round + ": wrote " + wrote + " file(s) from the reply");
+          } else {
+            logLine("fix round " + round + ": nothing new to apply — running the command as it is");
+          }
+          if (loopCancel.current) break;
+          /* 2) run the project's commands, one line at a time; stop at the first failure */
+          setRunBusy(!0);
+          const cmds = String(cmd || "").split("\n").map((s2) => s2.trim()).filter(Boolean);
+          let r = { ok: true, code: 0, ms: 0, stdout: "", stderr: "" };
+          let failedAt = "";
+          for (const one of cmds) {
+            r = await (
+              await fetch(HELPER_URL + "/run", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ cmd: one, cwd: project ? project.root : undefined, confirm: true, timeoutMs: 300000 }),
+              })
+            ).json();
+            setLastRun({ ...r, command: one });
+            logLine("fix round " + round + ": `" + one + "` → exit " + r.code + " in " + (r.ms / 1000).toFixed(1) + "s");
+            if (!r.ok) {
+              failedAt = one;
+              break;
+            }
+          }
+          setRunBusy(!1);
+          if (r.ok) {
+            logLine("fix round " + round + ": all " + cmds.length + " command(s) green — stopping after " + round + " round(s)");
+            done = true;
+            break;
+          }
+          const tail = ((r.stdout || "") + (r.stderr || "")).slice(-6000);
+          if (round >= max) {
+            logLine("fix round " + round + ": round cap reached (" + max + "); stopping with the failure below");
+            break;
+          }
+          logLine("fix round " + round + ": handing the `" + failedAt + "` failure to the model");
+          /* 3) feed the failure back; the reply becomes the next round's proposal */
+          await sendMessage(
+            "This command failed in " +
+              (project ? project.root : "my home folder") +
+              " (exit " +
+              r.code +
+              "): `" + failedAt + "`. Fix it — a unified diff for files that already exist, or a `### file: <path>` block for new ones.\n\n```\n$ " +
+              failedAt +
+              "\n" +
+              tail +
+              "\n```",
+          );
+          /* let React flush: the next round reads the newest reply from the ref, not a stale closure */
+          const had = mRef.current.length;
+          for (let w8 = 0; w8 < 60 && mRef.current.length <= had; w8++) await new Promise((ok) => setTimeout(ok, 100));
+        }
+      } finally {
+        setRunBusy(!1);
+        setLoopBusy(!1);
+        setProjectMsg(loopCancel.current ? "stopped by you" : done ? "green — the loop is done" : "loop finished (round cap)");
       }
-      setProjectMsg("round " + (fixRounds + 1) + ": still failing (exit " + r.code + ") — handing it to the model");
-      /* hand the failure straight to the send path — the composer state is not
-         updated yet at this point, so reading it back would send nothing at all */
-      sendMessage(
-        "This command failed in " +
-          (project ? project.root : "my home folder") +
-          " (exit " +
-          r.code +
-          "). Fix it, and answer with a unified diff I can apply.\n\n```\n$ " +
-          cmd +
-          "\n" +
-          tail +
-          "\n```",
-      );
+    },
+    stopFixLoop = () => {
+      loopCancel.current = !0;
+      try {
+        Qe.current && Qe.current.abort();
+      } catch {}
+      setProjectMsg("stopping the loop…");
     },
     /* ---- what this send will cost, before it goes ------------------------- */
     estimateSend = () => {
@@ -2987,8 +3415,10 @@ ${z.text}`,
       const total = system + history + draft + attached + pictures;
       const price = PRICES[i.model] || PRICES["deepseek-flash"];
       const peak = peakInfo(new Date()).inWindow;
-      const usd = (total / 1e6) * price.miss * (peak ? 2 : 1);
-      return { system, history, draft, attached: attached + pictures, total, usd, peak };
+      const cold = (y.hit || 0) + (y.miss || 0) === 0;
+      const hitRatio = cold ? 0 : (y.hit || 0) / ((y.hit || 0) + (y.miss || 0));
+      const usd = ((total * (1 - hitRatio) * price.miss + total * hitRatio * price.hit) / 1e6) * (peak ? 2 : 1);
+      return { system, history, draft, attached: attached + pictures, total, usd, peak, hitRatio, cold };
     },
     /* ---- fork: keep where you are, then carry on differently ---------------- */
     forkFrom = async (index) => {
@@ -3018,22 +3448,47 @@ ${z.text}`,
       if (!n) { setProjectMsg("add your DeepSeek key in Settings first"); return; }
       setCompareBusy(true);
       setCompare({ ask, flash: null, pro: null, busy: true });
+      cmpAbort.current = new AbortController();
       const run = async (model) => {
         try {
           const r = await callDeepSeek({
             apiKey: n, scrub: i.redact !== false, model, messages: [{ role: "system", content: CHEATSHEET }, { role: "user", content: ask }],
             thinking: false, temperature: 1.0, maxTokens: Math.min(Number(i.maxTokens) || 4000, 4000), onDelta: () => {},
+            signal: cmpAbort.current.signal,
           });
           const cost = r.usage ? await recordUsage(model, r.usage) : null;
           return { text: r.content || "(empty)", cost: cost ? cost.cost : 0, usage: r.usage || {}, finish: r.finishReason };
         } catch (err) {
-          return { text: "failed: " + String(err.message || err), cost: 0, usage: {}, error: true };
+          const aborted = err && (err.name === "AbortError" || /abort/i.test(String(err.message || "")));
+          return { text: aborted ? "cancelled" : "failed: " + String(err.message || err), cost: 0, usage: {}, error: true };
         }
       };
       const [flash, pro] = await Promise.all([run("deepseek-flash"), run("deepseek-v4-pro")]);
       setCompare({ ask, flash, pro, busy: false });
       setCompareBusy(false);
     },
+    cancelCompare = () => {
+      try {
+        cmpAbort.current && cmpAbort.current.abort();
+      } catch {}
+      setProjectMsg("cancelling the compare…");
+    },
+    paletteActions = () => [
+      { label: "new chat (the view clears; saved sessions are untouched)", run: () => { x([]); setSessionMsg("the chat is clear — this does not touch what you saved"); } },
+      { label: "open saved sessions", run: () => setSessionOpen(!0) },
+      { label: "cost breakdown of the next send", run: () => { const e3 = estimateSend(); setProjectMsg("this send: ~" + e3.total.toLocaleString() + " tokens ≈ " + fmtCost(e3.usd) + (e3.peak ? " at peak" : " off-peak")); } },
+      { label: "open the sent-request inspector", run: () => setSent([...(globalThis.__ABYSS_REQS || [])]) },
+      { label: "open the change journal", run: () => { setJournal([]); loadJournal(); } },
+      { label: "run the verify command", run: () => runVerify() },
+      { label: "apply & fix (the bounded loop)", run: () => applyFixLoop() },
+      { label: "compare flash vs pro", run: () => compareModels() },
+      { label: "second opinion from pro", run: () => reviewWithPro() },
+      { label: "trace… (triage a stack trace)", run: () => setTraceOpen(!0) },
+      { label: "index the project folder", run: () => indexProject(projPath) },
+      { label: "settings", run: () => t("settings") },
+      { label: "chat", run: () => t("chat") },
+      { label: "the daily idea", run: () => R() },
+    ],
     useComparison = (which) => {
       const picked = compare && compare[which];
       if (!picked || picked.error) return;
@@ -3057,6 +3512,85 @@ ${z.text}`,
     unpin = (id) => {
       K({ pinned: (i.pinned || []).filter((p2) => p2.id !== id) });
       setProjectMsg("unpinned");
+    },
+    /* ---- staleness: the map and the pins versus what is on disk now -------- */
+    checkPins = async () => {
+      const changed = [];
+      for (const p2 of i.pinned || []) {
+        if (!p2.path) continue;
+        try {
+          const r = await (await fetch(HELPER_URL + "/attach?path=" + encodeURIComponent(p2.path))).json();
+          if (r.ok && typeof r.text === "string" && r.text !== p2.text) changed.push(p2.id);
+        } catch {}
+      }
+      setStalePins(changed);
+    },
+    rePin = async (id) => {
+      const p2 = (i.pinned || []).find((x2) => x2.id === id);
+      if (!p2 || !p2.path) return;
+      try {
+        const r = await (await fetch(HELPER_URL + "/attach?path=" + encodeURIComponent(p2.path))).json();
+        if (!r.ok || typeof r.text !== "string") {
+          setProjectMsg("could not re-read " + (p2.name || "that file") + ": " + (r.error || "the helper said no"));
+          return;
+        }
+        K({ pinned: (i.pinned || []).map((x2) => (x2.id === id ? { ...x2, text: r.text, tokens: r.tokens || Math.ceil(r.text.length / 4), at: new Date().toISOString() } : x2)) });
+        setStalePins((prev) => prev.filter((x2) => x2 !== id));
+        setProjectMsg("re-read " + p2.name + " — the pin now holds the file as it is on disk");
+      } catch {
+        setProjectMsg("the helper is not answering");
+      }
+    },
+    /* ---- git: status, diff, stage and commit go through the helper ---------- */
+    refreshGit = async (root2) => {
+      const where = root2 || (project && project.root);
+      if (!where) { setGitStatus(null); setGitMsg(""); return; }
+      try {
+        const r = await (await fetch(HELPER_URL + "/git/status?path=" + encodeURIComponent(where))).json();
+        setGitStatus(r && r.ok ? r : null);
+        setGitMsg(r && r.ok ? "" : (r && r.error) || "the helper is not answering");
+      } catch { setGitMsg("the helper is not answering"); }
+    },
+    showGitDiff = async (file, staged) => {
+      if (!project) return;
+      try {
+        const r = await (await fetch(HELPER_URL + "/git/diff?path=" + encodeURIComponent(project.root) + "&file=" + encodeURIComponent(file) + (staged ? "&staged=1" : ""))).json();
+        setGitDiff(r && r.ok
+          ? { file, staged: !!staged, text: r.text || "(no difference against HEAD)", truncated: !!r.truncated }
+          : { file, staged: !!staged, text: (r && r.error) || "could not read the diff", truncated: false });
+      } catch { setGitMsg("the helper is not answering"); }
+    },
+    stageFiles = async (files) => {
+      if (!project) return;
+      try {
+        const r = await (await fetch(HELPER_URL + "/git/stage", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: project.root, files, confirm: true }) })).json();
+        setGitMsg(r && r.ok ? "staged " + (files && files.length ? files.join(", ") : "everything") : "could not stage: " + ((r && r.error) || "?"));
+        await refreshGit();
+      } catch { setGitMsg("the helper is not answering"); }
+    },
+    commitChanges = async () => {
+      if (!project) return;
+      const message = gitCommitMsg.trim();
+      if (!message) { setGitMsg("a commit needs a message"); return; }
+      try {
+        const r = await (await fetch(HELPER_URL + "/git/commit", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: project.root, message, confirm: true }) })).json();
+        if (r && r.ok) {
+          setGitMsg("committed " + r.hash + " — " + message);
+          setGitCommitMsg("");
+          setGitDiff(null);
+          await refreshGit();
+        } else setGitMsg("could not commit: " + ((r && r.error) || "?"));
+      } catch { setGitMsg("the helper is not answering"); }
+    },
+    checkFresh = async () => {
+      if (project && project.root) {
+        try {
+          const t2 = await (await fetch(HELPER_URL + "/fs/tree?limit=4000&path=" + encodeURIComponent(project.root))).json();
+          if (t2 && !t2.error) setProjectStale((t2.newest || 0) > (project.newest || 0));
+        } catch {}
+        await refreshGit(project.root);
+      }
+      await checkPins();
     },
     triageTrace = () => {
       const text = trace || "";
@@ -3267,30 +3801,31 @@ ${z.text}`,
   LIVE.model = i.model;
   return L
     ? jsxRuntime.jsxs("div", {
-        style: STYLES.app,
+        style: lay.app,
         children: [
           jsxRuntime.jsx("style", { children: APP_CSS }),
           jsxRuntime.jsxs("nav", {
-            style: STYLES.rail,
+            id: "abyss-rail",
+            style: lay.rail,
             children: [
               jsxRuntime.jsxs("div", {
-                style: STYLES.brand,
+                style: lay.brand,
                 children: [
                   jsxRuntime.jsx(Icon, { name: "mark", size: 30, strokeWidth: 1.4 }),
                   jsxRuntime.jsxs("div", {
                     children: [
-                      jsxRuntime.jsx("div", { style: STYLES.wordmark, children: "ABYSS" }),
-                      jsxRuntime.jsx("div", { style: STYLES.wordmarkSub, children: "LOCAL AI CONSOLE" }),
+                      jsxRuntime.jsx("div", { style: lay.wordmark, children: "ABYSS" }),
+                      jsxRuntime.jsx("div", { style: lay.wordmarkSub, children: "LOCAL AI CONSOLE" }),
                     ],
                   }),
                 ],
               }),
-              jsxRuntime.jsx("div", { style: STYLES.railRule }),
+              jsxRuntime.jsx("div", { style: lay.railRule }),
               jsxRuntime.jsxs("div", {
-                style: STYLES.powered,
+                style: lay.powered,
                 children: [
                   "powered by ",
-                  jsxRuntime.jsx("span", { style: STYLES.poweredName, children: "DeepSeek" }),
+                  jsxRuntime.jsx("span", { style: lay.poweredName, children: "DeepSeek" }),
                 ],
               }),
               jsxRuntime.jsx("div", { style: { height: 14 } }),
@@ -3303,8 +3838,11 @@ ${z.text}`,
                 jsxRuntime.jsxs(
                   "button",
                   {
-                    onClick: () => t(id),
-                    style: { ...STYLES.navBtn, ...(e === id ? STYLES.navBtnOn : {}) },
+                    onClick: () => {
+                      t(id);
+                      setNavOpen(!1);
+                    },
+                    style: { ...lay.navBtn, ...(e === id ? STYLES.navBtnOn : {}) },
                     children: [
                       jsxRuntime.jsx(Icon, { name: icon, size: 18, color: e === id ? "var(--sonar)" : "var(--sonar-dim)" }),
                       jsxRuntime.jsx("span", { children: label }),
@@ -3316,23 +3854,36 @@ ${z.text}`,
               ),
               jsxRuntime.jsx("div", { style: { flex: 1 } }),
               jsxRuntime.jsxs("div", {
-                style: STYLES.railFoot,
+                style: lay.railFoot,
                 children: [
-                  jsxRuntime.jsx("div", { style: STYLES.tagline, children: "DIVE DEEPER" }),
-                  jsxRuntime.jsx("div", { style: STYLES.tagline, children: "BUILD FASTER" }),
-                  jsxRuntime.jsx("div", { style: STYLES.tagline, children: "A BRIGHTER TOMORROW" }),
-                  jsxRuntime.jsx("div", { style: STYLES.railRuleThin }),
-                  jsxRuntime.jsx("div", { style: STYLES.version, children: "v0.1.0" }),
+                  jsxRuntime.jsx("div", { style: lay.tagline, children: "DIVE DEEPER" }),
+                  jsxRuntime.jsx("div", { style: lay.tagline, children: "BUILD FASTER" }),
+                  jsxRuntime.jsx("div", { style: lay.tagline, children: "A BRIGHTER TOMORROW" }),
+                  jsxRuntime.jsx("div", { style: lay.railRuleThin }),
+                  jsxRuntime.jsx("div", { style: lay.version, children: "v0.1.0" }),
                   jsxRuntime.jsxs("div", {
-                    style: STYLES.localStatus,
+                    style: lay.localStatus,
                     children: [jsxRuntime.jsx("span", { style: STYLES.statusDot }), "Local · Offline · Yours"],
                   }),
                 ],
               }),
             ],
           }),
+          device === "mobile" &&
+            jsxRuntime.jsx("button", {
+              type: "button",
+              onClick: () => setNavOpen((open) => !open),
+              "aria-label": navOpen ? "Close navigation" : "Open navigation",
+              "aria-expanded": navOpen ? "true" : "false",
+              "aria-controls": "abyss-rail",
+              style: LAYOUTS.mobile.navToggle,
+              children: navOpen ? "✕" : "☰",
+            }, "navtoggle"),
+          device === "mobile" &&
+            navOpen &&
+            jsxRuntime.jsx("div", { onClick: () => setNavOpen(!1), style: LAYOUTS.mobile.scrim }, "navscrim"),
           jsxRuntime.jsxs("main", {
-            style: STYLES.main,
+            style: lay.main,
             children: [
               Ul.warn &&
                 !Ul.inWindow &&
@@ -3375,13 +3926,13 @@ ${z.text}`,
                   if (patch) {
                     return jsxRuntime.jsx("div", {
                       style: { padding: "0 26px 8px" },
-                      children: jsxRuntime.jsx(PatchReview, { found: patch, onNote: (msg) => M(msg) }),
+                      children: jsxRuntime.jsx(PatchReview, { found: patch, onNote: (msg) => { M(msg); setProjectMsg(msg); }, key: m.length }),
                     });
                   }
                   return blocks.length
                     ? jsxRuntime.jsx("div", {
                         style: { padding: "0 26px 8px" },
-                        children: jsxRuntime.jsx(WriteReview, { blocks, onNote: (msg) => M(msg) }),
+                        children: jsxRuntime.jsx(WriteReview, { blocks, onNote: (msg) => { M(msg); setProjectMsg(msg); }, key: m.length }),
                       })
                     : null;
                 })(),
@@ -3390,7 +3941,7 @@ ${z.text}`,
                   children: [
                     jsxRuntime.jsxs("div", {
                       ref: Ve,
-                      style: STYLES.chatScroll,
+                      style: lay.content,
                       children: [
                         m.length === 0 &&
                           jsxRuntime.jsxs("div", {
@@ -3657,68 +4208,30 @@ ${z.text}`,
                           children: i.panelsOpen ? "panels ▴" : "panels ▾",
                         }),
                         jsxRuntime.jsx("span", {
-                          style: { color: "var(--foam)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" },
-                          children: project ? project.root.split("/").filter(Boolean).pop() + " · " + project.count + " files" : "no project indexed",
+                          style: { color: projectStale ? "var(--amber)" : "var(--foam)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" },
+                          children: project ? project.root.split("/").filter(Boolean).pop() + " · " + project.count + " files" + (projectStale ? " · files changed — press re-index" : "") : "no project indexed",
                         }),
                         jsxRuntime.jsxs("span", {
-                          style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" },
-                          children: [sessions.length, " saved", sessionName ? " · naming: " + sessionName : ""],
+                          style: { marginLeft: "auto", color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" },
+                          children: [
+                            (i.projectBudgets || {})[project ? project.root : "~"] != null ? "project " : "today ",
+                            fmtCost(
+                              (i.projectBudgets || {})[project ? project.root : "~"] != null
+                                ? ((daily && daily.byProject && daily.byProject[project ? project.root : "~"]) || { cost: 0 }).cost
+                                : daily && daily.date === todayIndiana()
+                                  ? daily.cost
+                                  : 0,
+                            ),
+                            " of ",
+                            fmtCost(
+                              (i.projectBudgets || {})[project ? project.root : "~"] != null
+                                ? Number((i.projectBudgets || {})[project ? project.root : "~"])
+                                : Number(i.budgetUsd) > 0
+                                  ? Number(i.budgetUsd)
+                                  : 0,
+                            ),
+                          ],
                         }),
-                        jsxRuntime.jsx("span", { style: { marginLeft: "auto", display: "flex", gap: 10, alignItems: "center" }, children: [
-                          jsxRuntime.jsxs("span", {
-                            style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" },
-                            children: [i.model, i.thinking ? " · thinking " + i.effort : " · thinking off"],
-                          }),
-                          jsxRuntime.jsx("button", {
-                            style: STYLES.ghostBtn,
-                            title: "what this send will cost, and what is in it",
-                            onClick: () => {
-                              const e2 = estimateSend();
-                              setProjectMsg(
-                                "this send: ~" + e2.total.toLocaleString() + " tokens ≈ " + fmtCost(e2.usd) +
-                                  (e2.peak ? " at peak" : " off-peak") +
-                                  " — system " + e2.system.toLocaleString() +
-                                  ", history " + e2.history.toLocaleString() +
-                                  ", attachments " + e2.attached.toLocaleString(),
-                              );
-                              K({ panelsOpen: true });
-                            },
-                            children: (() => {
-                              const e2 = estimateSend();
-                              return "send ≈ " + (e2.total / 1000).toFixed(1) + "k tok ≈ " + fmtCost(e2.usd);
-                            })(),
-                          }),
-                          jsxRuntime.jsx("button", {
-                            style: STYLES.ghostBtn,
-                            title: "every change made through this page, with a button to put any of them back",
-                            onClick: () => {
-                              setJournal(journal ? null : []);
-                              loadJournal();
-                            },
-                            children: "changes",
-                          }),
-                          jsxRuntime.jsxs("span", {
-                            style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" },
-                            children: [
-                              (i.projectBudgets || {})[project ? project.root : "~"] != null ? "project " : "today ",
-                              fmtCost(
-                                (i.projectBudgets || {})[project ? project.root : "~"] != null
-                                  ? ((daily && daily.byProject && daily.byProject[project ? project.root : "~"]) || { cost: 0 }).cost
-                                  : daily && daily.date === todayIndiana()
-                                    ? daily.cost
-                                    : 0,
-                              ),
-                              " of ",
-                              fmtCost(
-                                (i.projectBudgets || {})[project ? project.root : "~"] != null
-                                  ? Number((i.projectBudgets || {})[project ? project.root : "~"])
-                                  : Number(i.budgetUsd) > 0
-                                    ? Number(i.budgetUsd)
-                                    : 0,
-                              ),
-                            ],
-                          }),
-                        ] }),
                       ],
                     }),
                     i.panelsOpen &&
@@ -3741,24 +4254,59 @@ ${z.text}`,
                               jsxRuntime.jsx("input", {
                                 style: { ...STYLES.input, width: 150 },
                                 placeholder: "tags, comma, separated",
+                                list: "tag-hints",
                                 value: sessionTags,
                                 onChange: (h) => setSessionTags(h.target.value),
+                              }),
+                              jsxRuntime.jsx("datalist", {
+                                id: "tag-hints",
+                                children: [...new Set(sessions.flatMap((s2) => s2.tags || []))].map((tg) => jsxRuntime.jsx("option", { value: tg }, tg)),
                               }),
                             jsxRuntime.jsx("button", { style: STYLES.ghostBtn, onClick: () => saveSession(sessionName), children: "save" }),
                             jsxRuntime.jsx("button", {
                               style: STYLES.ghostBtn,
                               onClick: () => {
+                                if (activeTab) setTabs((prev2) => prev2.map((t2) => (t2.key === activeTab ? { ...t2, messages: m.filter((x) => !x.streaming) } : t2)));
+                                setActiveTab(null);
                                 x([]);
-                                setSessionMsg("the chat is clear — this does not touch what you saved");
+                                setSessionMsg("the chat is clear — open chats keep their tabs; saved sessions are untouched");
                               },
                               children: "new",
                             }),
+                            jsxRuntime.jsx("span", {
+                              style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap", fontSize: 11 },
+                              children: activeTab ? "current: " + ((tabs.find((t2) => t2.key === activeTab) || {}).name || "?") : "current: unsaved chat",
+                            }),
+                            tabs.map((t2) =>
+                              jsxRuntime.jsxs(
+                                "span",
+                                { style: { display: "flex", gap: 6, alignItems: "center", ...STYLES.chip, width: "auto", padding: "3px 10px", fontSize: 11, borderColor: t2.key === activeTab ? "var(--sonar)" : undefined }, children: [
+                                  jsxRuntime.jsx("button", {
+                                    style: { background: "none", border: 0, padding: 0, color: t2.key === activeTab ? "var(--foam)" : "var(--kelp)", cursor: "pointer", font: "inherit" },
+                                    title: "switch to this open chat",
+                                    onClick: () => switchTab(t2.key),
+                                    children: t2.name,
+                                  }),
+                                  jsxRuntime.jsx("button", { style: STYLES.trayX, title: "close this tab (the saved session stays on disk)", onClick: () => closeTab(t2.key), children: "×" }),
+                                ] },
+                                t2.key,
+                              ),
+                            ),
                             jsxRuntime.jsxs("button", {
                               style: STYLES.ghostBtn,
                               onClick: () => setSessionOpen(!sessionOpen),
                               children: ["open (", sessions.length, ")"],
                             }),
                             jsxRuntime.jsx("button", { style: STYLES.ghostBtn, onClick: exportSession, children: "export" }),
+                            jsxRuntime.jsx("button", { style: STYLES.ghostBtn, title: "download every saved session and recipe as one json file", onClick: exportLibrary, children: "export library" }),
+                            jsxRuntime.jsx("input", {
+                              style: { ...STYLES.input, width: 210 },
+                              placeholder: "import library from this path…",
+                              value: libPath,
+                              onChange: (h) => setLibPath(h.target.value),
+                              onKeyDown: (h) => h.key === "Enter" && importLibrary(),
+                            }),
+                            jsxRuntime.jsx("button", { style: STYLES.ghostBtn, title: "read a library json and merge it in — the same id updates, new ids are added", onClick: importLibrary, children: "import library" }),
                             sessionMsg || libNote
                               ? jsxRuntime.jsx("span", {
                                   style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" },
@@ -3767,6 +4315,128 @@ ${z.text}`,
                               : null,
                           ],
                         }),
+                        jsxRuntime.jsxs("div", {
+                          style: { ...STYLES.projectBar, marginTop: 8 },
+                          children: [
+                            jsxRuntime.jsx("span", {
+                              style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" },
+                              children: [i.model, i.thinking ? " · thinking " + i.effort : " · thinking off"],
+                            }),
+                            jsxRuntime.jsx("button", {
+                              style: STYLES.ghostBtn,
+                              title: "what this send will cost — click for the token breakdown",
+                              onClick: () => {
+                                const e2 = estimateSend();
+                                setProjectMsg(
+                                  "this send: ~" + e2.total.toLocaleString() + " tokens ≈ " + fmtCost(e2.usd) +
+                                    (e2.peak ? " at peak" : " off-peak") +
+                                    " — system " + e2.system.toLocaleString() +
+                                    ", history " + e2.history.toLocaleString() +
+                                    ", attachments " + e2.attached.toLocaleString(),
+                                );
+                              },
+                              children: "cost ▾",
+                            }),
+                            jsxRuntime.jsx("button", {
+                              style: STYLES.ghostBtn,
+                              title: "the exact request bodies that went out, in order, copyable",
+                              onClick: () => {
+                                setSent(sent ? null : [...(globalThis.__ABYSS_REQS || [])]);
+                              },
+                              children: "sent ▾",
+                            }),
+                            jsxRuntime.jsx("button", {
+                              style: STYLES.ghostBtn,
+                              title: "every change made through this page, with a button to put any of them back",
+                              onClick: () => {
+                                setJournal(journal ? null : []);
+                                loadJournal();
+                              },
+                              children: "changes",
+                            }),
+                            jsxRuntime.jsxs("span", {
+                              style: { marginLeft: "auto", color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" },
+                              children: [sessions.length, " saved", sessionName ? " · naming: " + sessionName : ""],
+                            }),
+                          ],
+                        }),
+                        jsxRuntime.jsxs("div", {
+                          style: { ...STYLES.projectBar, marginTop: 8 },
+                          children: [
+                            jsxRuntime.jsx("span", {
+                              style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" },
+                              children:
+                                "git · " +
+                                (gitStatus && gitStatus.ok
+                                  ? gitStatus.branch + " at " + gitStatus.head + (gitStatus.clean ? " · clean" : " · " + gitStatus.changed.length + " changed")
+                                  : gitMsg || "no repo in this project"),
+                            }),
+                            gitStatus && gitStatus.ok
+                              ? jsxRuntime.jsx("button", { style: STYLES.ghostBtn, title: "ask git again", onClick: () => refreshGit(), children: "refresh" })
+                              : null,
+                            gitStatus && gitStatus.ok && !gitStatus.clean
+                              ? jsxRuntime.jsx("button", { style: STYLES.ghostBtn, title: "stage every change — asks nothing, stages a lot; commit stays explicit", onClick: () => stageFiles([]), children: "stage all" })
+                              : null,
+                            gitStatus && gitStatus.ok
+                              ? gitStatus.changed.slice(0, 12).map((c2) =>
+                                  jsxRuntime.jsx(
+                                    "button",
+                                    {
+                                      style: { ...STYLES.chip, width: "auto", padding: "3px 10px", fontSize: 11, cursor: "pointer", borderColor: gitDiff && gitDiff.file === c2.path ? "var(--sonar)" : undefined },
+                                      title: "show this file's diff",
+                                      onClick: () => showGitDiff(c2.path, c2.xy[0] !== "?" && c2.xy[0] !== " "),
+                                      children: c2.xy + " " + c2.path,
+                                    },
+                                    c2.path,
+                                  ),
+                                )
+                              : null,
+                            gitStatus && gitStatus.ok && !gitStatus.clean
+                              ? jsxRuntime.jsxs("span", { style: { marginLeft: "auto", display: "flex", gap: 8, alignItems: "center" }, children: [
+                                  jsxRuntime.jsx("input", {
+                                    style: { ...STYLES.input, width: 220 },
+                                    placeholder: "commit message…",
+                                    value: gitCommitMsg,
+                                    onChange: (h) => setGitCommitMsg(h.target.value),
+                                    onKeyDown: (h) => h.key === "Enter" && commitChanges(),
+                                  }),
+                                  jsxRuntime.jsx("button", { style: STYLES.ghostBtn, disabled: !gitCommitMsg.trim(), onClick: () => commitChanges(), children: "commit" }),
+                                ] })
+                              : null,
+                          ],
+                        }),
+                        gitDiff
+                          ? jsxRuntime.jsxs("div", { style: STYLES.projectHits, children: [
+                              jsxRuntime.jsxs("div", { style: { display: "flex", gap: 8, alignItems: "center" }, children: [
+                                jsxRuntime.jsx("span", { style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", fontSize: 11 }, children: "diff vs HEAD · " + gitDiff.file + (gitDiff.truncated ? " · cut" : "") }),
+                                jsxRuntime.jsx("button", { style: STYLES.microBtn, title: "stage this file", onClick: () => stageFiles([gitDiff.file]), children: "stage this file" }),
+                                jsxRuntime.jsx("button", { style: { ...STYLES.trayX, marginLeft: "auto" }, title: "close the diff", onClick: () => setGitDiff(null), children: "×" }),
+                              ] }),
+                              jsxRuntime.jsx("pre", { style: { margin: "6px 0 0", maxHeight: 260, overflow: "auto", fontSize: 11.5, color: "var(--foam)", whiteSpace: "pre-wrap" }, children: gitDiff.text }),
+                            ] })
+                          : null,
+                        task && (task.goal || (task.steps || []).length)
+                          ? jsxRuntime.jsxs("div", { style: { ...STYLES.projectBar, marginTop: 8, flexDirection: "column", alignItems: "flex-start", gap: 4 }, children: [
+                              jsxRuntime.jsxs("div", { style: { display: "flex", gap: 8, alignItems: "center", width: "100%" }, children: [
+                                jsxRuntime.jsx("span", { style: { color: "var(--sonar)", fontFamily: "'JetBrains Mono',monospace", fontSize: 11 }, children: "task · " + (task.goal || "(no goal)") }),
+                                jsxRuntime.jsx("span", { style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", fontSize: 11 }, children: (task.steps || []).filter((s2) => s2.done).length + "/" + (task.steps || []).length + " done" }),
+                                jsxRuntime.jsx("span", { style: { color: Number(i.taskBudgetUsd) > 0 && taskSpent >= Number(i.taskBudgetUsd) ? "var(--amber)" : "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", fontSize: 11 }, children: "spent " + fmtCost(taskSpent) + (Number(i.taskBudgetUsd) > 0 ? " of " + fmtCost(Number(i.taskBudgetUsd)) : " (no task budget set)") }),
+                                jsxRuntime.jsx("input", {
+                                  style: { ...STYLES.input, width: 130 },
+                                  placeholder: "task budget $ — 0 is off",
+                                  value: Number(i.taskBudgetUsd) > 0 ? String(i.taskBudgetUsd) : "",
+                                  onChange: (h) => K({ taskBudgetUsd: Number(h.target.value) || 0 }),
+                                }),
+                                jsxRuntime.jsx("button", { style: { ...STYLES.trayX, marginLeft: "auto" }, title: "clear the task list", onClick: () => { setTask(null); storageSet(STORAGE_KEYS.task, null); }, children: "×" }),
+                              ] }),
+                              (task.steps || []).map((s2, i2) =>
+                                jsxRuntime.jsxs("div", { style: { display: "flex", gap: 8, alignItems: "center", fontFamily: "'JetBrains Mono',monospace", fontSize: 11, color: s2.done ? "var(--kelp)" : "var(--foam)" }, children: [
+                                  jsxRuntime.jsx("button", { style: STYLES.microBtn, title: s2.done ? "mark this step not done" : "mark this step done", onClick: () => { const nextTask = { ...task, steps: task.steps.map((x2, j2) => (j2 === i2 ? { ...x2, done: !x2.done } : x2)) }; setTask(nextTask); storageSet(STORAGE_KEYS.task, nextTask); }, children: s2.done ? "[x]" : "[ ]" }),
+                                  jsxRuntime.jsx("span", { children: s2.text }),
+                                ] }, i2),
+                              ),
+                            ] })
+                          : null,
                         journal &&
                           jsxRuntime.jsxs("div", {
                             style: STYLES.projectHits,
@@ -3805,6 +4475,41 @@ ${z.text}`,
                                     ),
                                   ),
                               jsxRuntime.jsx("button", { style: { ...STYLES.microBtn, alignSelf: "flex-start", marginTop: 4 }, onClick: () => setJournal(null), children: "close" }),
+                            ],
+                          }),
+                        sent &&
+                          jsxRuntime.jsxs("div", {
+                            style: STYLES.projectHits,
+                            children: [
+                              jsxRuntime.jsx("div", {
+                                style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", fontSize: 11 },
+                                children: "the last " + sent.length + " request(s), newest last — exactly what left the machine, after scrubbing",
+                              }),
+                              sent.length === 0
+                                ? jsxRuntime.jsx("div", { style: { color: "var(--kelp)", fontSize: 11.5 }, children: "nothing sent yet this visit" })
+                                : sent.map((q, i2) =>
+                                    jsxRuntime.jsxs(
+                                      "div",
+                                      { style: { display: "flex", flexDirection: "column", gap: 4, borderTop: "1px solid rgba(120,180,210,0.14)", paddingTop: 6 }, children: [
+                                        jsxRuntime.jsxs("div", { style: { display: "flex", gap: 8, alignItems: "center", fontFamily: "'JetBrains Mono',monospace", fontSize: 11, color: "var(--foam)" }, children: [
+                                          jsxRuntime.jsx("span", { children: "#" + (i2 + 1) + " " + String(q.at || "").slice(11, 19) + " · " + q.model + " · " + ((q.body.messages || []).length) + " messages · " + (q.body.tools ? q.body.tools.length + " tools" : "no tools") }),
+                                          jsxRuntime.jsx("button", {
+                                            style: { ...STYLES.microBtn, marginLeft: "auto" },
+                                            onClick: () => {
+                                              try {
+                                                navigator.clipboard && navigator.clipboard.writeText(JSON.stringify(q.body, null, 1));
+                                              } catch {}
+                                              M("the request json is on the clipboard");
+                                            },
+                                            children: "copy",
+                                          }),
+                                        ] }),
+                                        jsxRuntime.jsx("pre", { style: { ...STYLES.pre, maxHeight: 180, fontSize: 10.5 }, children: JSON.stringify(q.body, null, 1).slice(0, 4000) }),
+                                      ] },
+                                      i2,
+                                    ),
+                                  ),
+                              jsxRuntime.jsx("button", { style: { ...STYLES.microBtn, alignSelf: "flex-start", marginTop: 4 }, onClick: () => setSent(null), children: "close" }),
                             ],
                           }),
                         sessionOpen &&
@@ -3847,7 +4552,20 @@ ${z.text}`,
                                                 }),
                                               ],
                                             }),
-                                            jsxRuntime.jsx("button", { style: STYLES.trayX, title: "delete", onClick: () => deleteSession(sn.id), children: "×" }),
+                                            jsxRuntime.jsx("button", {
+                                              style: STYLES.trayX,
+                                              title: confirmKill === sn.id ? "click again to delete for good" : "delete (asks once first — the copy on disk goes too)",
+                                              onClick: () => {
+                                                if (confirmKill === sn.id) {
+                                                  setConfirmKill("");
+                                                  deleteSession(sn.id);
+                                                } else {
+                                                  setConfirmKill(sn.id);
+                                                  setTimeout(() => setConfirmKill((c2) => (c2 === sn.id ? "" : c2)), 4000);
+                                                }
+                                              },
+                                              children: confirmKill === sn.id ? "sure?" : "×",
+                                            }),
                                           ],
                                         },
                                         sn.id,
@@ -3888,10 +4606,9 @@ ${z.text}`,
                             ),
                         jsxRuntime.jsx("button", {
                           style: STYLES.ghostBtn,
-                          disabled: compareBusy,
-                          title: "send the same question to flash and to pro, side by side, with both bills",
-                          onClick: compareModels,
-                          children: compareBusy ? "comparing…" : "compare flash vs pro",
+                          title: "send the same question to flash and to pro side by side, each with its own bill — use it when you have not asked yet; while it runs, the same button cancels it",
+                          onClick: () => (compareBusy ? cancelCompare() : compareModels()),
+                          children: compareBusy ? "cancel compare" : "compare flash vs pro",
                         }),
                             jsxRuntime.jsx("span", { style: { marginLeft: "auto", display: "flex", gap: 8, alignItems: "center" }, children: [
                               jsxRuntime.jsxs("span", {
@@ -3908,9 +4625,9 @@ ${z.text}`,
                               }),
                               jsxRuntime.jsx("button", {
                                 style: STYLES.ghostBtn,
-                                title: "hand the last question to the big model and ask for a blunt review",
+                                title: "hand the last exchange to the pro model and ask it to be blunt about what is wrong — use it when you already have an answer",
                                 onClick: reviewWithPro,
-                                children: "review with pro",
+                                children: "second opinion from pro",
                               }),
                             ] }),
                           ],
@@ -3921,9 +4638,23 @@ ${z.text}`,
                               children: [
                                 jsxRuntime.jsx("span", { style: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" }, children: "pinned" }),
                                 (i.pinned || []).map((p2) =>
-                                  jsxRuntime.jsxs("span", { style: { display: "flex", gap: 6, alignItems: "center", ...STYLES.chip, width: "auto", padding: "3px 10px", fontSize: 11 }, children: [
-                                    p2.name + " · " + (p2.tokens || 0).toLocaleString() + " tok",
-                                    jsxRuntime.jsx("button", { style: STYLES.trayX, title: "unpin", onClick: () => unpin(p2.id), children: "×" }),
+                                  jsxRuntime.jsxs("span", { style: { display: "flex", gap: 6, alignItems: "center", ...STYLES.chip, width: "auto", padding: "3px 10px", fontSize: 11, ...(stalePins.includes(p2.id) ? { borderColor: "var(--amber)", color: "var(--amber)" } : {}) }, children: [
+                                    p2.name + " · " + (p2.tokens || 0).toLocaleString() + " tok" + (p2.at ? " · " + String(p2.at).slice(5, 16).replace("T", " ") : "") + (stalePins.includes(p2.id) ? " · changed on disk" : ""),
+                                    p2.path ? jsxRuntime.jsx("button", { style: STYLES.trayX, title: "re-read this file now", onClick: () => rePin(p2.id), children: "↻" }) : null,
+                                    jsxRuntime.jsx("button", {
+                                      style: STYLES.trayX,
+                                      title: confirmUnpin === p2.id ? "click again to unpin" : "unpin (asks once first)",
+                                      onClick: () => {
+                                        if (confirmUnpin === p2.id) {
+                                          setConfirmUnpin("");
+                                          unpin(p2.id);
+                                        } else {
+                                          setConfirmUnpin(p2.id);
+                                          setTimeout(() => setConfirmUnpin((c2) => (c2 === p2.id ? "" : c2)), 4000);
+                                        }
+                                      },
+                                      children: confirmUnpin === p2.id ? "sure?" : "×",
+                                    }),
                                   ] }, p2.id),
                                 ),
                                 jsxRuntime.jsxs("span", { style: { marginLeft: "auto", color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace", whiteSpace: "nowrap" }, children: ["cached after the first send · session hit-rate ", $l + "%"] }),
@@ -4009,6 +4740,7 @@ ${z.text}`,
                                     " tokens if sent whole (≈ ",
                                     fmtCost((project.tokens / 1e6) * 0.15),
                                     " off-peak)",
+                                    project.indexedAt ? " · indexed " + new Date(project.indexedAt).toTimeString().slice(0, 5) : "",
                                   ],
                                 })
                               : jsxRuntime.jsx("input", {
@@ -4021,6 +4753,13 @@ ${z.text}`,
                             project
                               ? jsxRuntime.jsxs(jsxRuntime.Fragment, {
                                   children: [
+                                    jsxRuntime.jsx("button", {
+                                      style: STYLES.ghostBtn,
+                                      disabled: projBusy,
+                                      title: "walk the folder again — the map picks up new and changed files",
+                                      onClick: () => indexProject(project.root),
+                                      children: projBusy ? "indexing…" : "re-index",
+                                    }),
                                     jsxRuntime.jsx("button", {
                                       style: STYLES.ghostBtn,
                                       title: "put the map in the next message so the model can ask for files by path",
@@ -4102,19 +4841,16 @@ ${z.text}`,
                               }),
                               jsxRuntime.jsx("button", {
                                 style: STYLES.ghostBtn,
-                                disabled: runBusy,
-                                title: "run it, hand the failure to the model, then run again — capped so the cost stays bounded",
-                                onClick: () => runVerifyAndFix(2),
-                                children: "run & fix (" + fixRounds + "/2)",
+                                disabled: runBusy || loopBusy,
+                                title: "apply what the last reply proposed, run the command, hand failures back to the model — up to 3 rounds, with a log and a stop",
+                                onClick: () => applyFixLoop(),
+                                children: loopBusy ? "loop running…" : "apply & fix (3)",
                               }),
-                              fixRounds
+                              loopBusy
                                 ? jsxRuntime.jsx("button", {
                                     style: STYLES.ghostBtn,
-                                    onClick: () => {
-                                      setFixRounds(0);
-                                      setProjectMsg("round counter back to zero");
-                                    },
-                                    children: "reset rounds",
+                                    onClick: () => stopFixLoop(),
+                                    children: "stop",
                                   })
                                 : null,
                               jsxRuntime.jsx("button", {
@@ -4313,7 +5049,7 @@ ${z.text}`,
                         ],
                       }),
                     jsxRuntime.jsxs("div", {
-                      style: STYLES.inputRow,
+                      style: lay.inputRow,
                       children: [
                         jsxRuntime.jsxs("div", {
                           style: STYLES.inputShell,
@@ -4348,11 +5084,11 @@ ${z.text}`,
                         }),
                         B
                           ? jsxRuntime.jsx("button", {
-                              style: { ...STYLES.sendBtn, background: "var(--coral)" },
+                              style: { ...lay.sendBtn, background: "var(--coral)" },
                               onClick: () => Qe.current && Qe.current.abort(),
                               children: "stop",
                             })
-                          : jsxRuntime.jsx("button", { style: STYLES.sendBtn, onClick: () => sendMessage(), children: "Send ↵" }),
+                          : jsxRuntime.jsx("button", { style: lay.sendBtn, onClick: () => sendMessage(), children: "Send ↵" }),
                       ],
                     }),
                   ],
@@ -4750,7 +5486,7 @@ ${z.text}`,
                             jsxRuntime.jsx("span", {
                               style: { color: "var(--kelp)", fontWeight: 400 },
                               children:
-                                "— a small program on this machine, started for you by macOS at login and kept alive by it. Your room refuses calls that come from a web page, so the helper makes them on the page's behalf; it also reads files, runs commands and keeps the session library.",
+                                "— a small program on this machine, started for you by macOS at login and kept alive by it. Your room refuses calls that come from a web page, so the helper makes them on the page's behalf; it also reads files, runs commands and keeps the session library. The room link is dropped after about 75 seconds of quiet and reconnects on your next call — that pause is the reconnect, not a hang. Closing this tab asks the helper to stop; macOS starts it again on your next visit.",
                             }),
                           ],
                         }),
@@ -4860,16 +5596,16 @@ ${z.text}`,
                           ],
                         }),
                         jsxRuntime.jsxs("div", {
-                          style: { display: "flex", gap: 8, marginTop: 6 },
+                          style: lay.fieldRow,
                           children: [
                             jsxRuntime.jsx("input", {
-                              style: STYLES.input,
+                              style: { ...STYLES.input, minWidth: 0 },
                               placeholder: "http://127.0.0.1:13001",
                               value: i.mcpUrl,
                               onChange: (h) => K({ mcpUrl: h.target.value }),
                             }),
                             jsxRuntime.jsx("input", {
-                              style: STYLES.input,
+                              style: { ...STYLES.input, minWidth: 0 },
                               placeholder: "session token — cat ~/.gemini-for-macos/session-token",
                               value: i.mcpToken || "",
                               onChange: (h) => K({ mcpToken: h.target.value }),
@@ -5169,26 +5905,25 @@ ${z.text}`,
             ],
           }),
           jsxRuntime.jsxs("footer", {
-            style: STYLES.sonar,
+            style: lay.sonar,
             children: [
-              jsxRuntime.jsxs("div", { style: STYLES.sonarLabel, children: [
+              jsxRuntime.jsxs("div", { style: lay.sonarLabel, children: [
                 jsxRuntime.jsx("div", { style: STYLES.sonarPing }),
-                jsxRuntime.jsx("span", { style: STYLES.sonarLabelText, children: "LIVE COST METER" }),
+                jsxRuntime.jsx("span", { style: lay.sonarLabelText, children: "LIVE COST METER" }),
               ] }),
               jsxRuntime.jsx("div", {
-                style: STYLES.sonarBarWrap,
+                style: lay.sonarBarWrap,
                 title: `cache hit ratio ${$l}% — ${Ul.inWindow ? "PEAK 2x" : "off-peak"} — hits bill at $${Ul.inWindow ? PRICES[i.model].hitP : PRICES[i.model].hit}/M vs $${Ul.inWindow ? PRICES[i.model].missP : PRICES[i.model].miss}/M`,
                 children: jsxRuntime.jsx("div", { style: { ...STYLES.sonarBarHit, width: `${$l}%` } }),
               }),
               jsxRuntime.jsxs("div", {
-                style: STYLES.sonarNums,
+                style: lay.sonarNums,
                 children: [
                   jsxRuntime.jsxs("span", { children: ["hit ", jsxRuntime.jsx("b", { style: { color: "var(--foam)" }, children: y.hit.toLocaleString() })] }),
                   jsxRuntime.jsxs("span", { children: ["miss ", jsxRuntime.jsx("b", { style: { color: "var(--foam)" }, children: y.miss.toLocaleString() })] }),
                   jsxRuntime.jsxs("span", { children: ["out ", jsxRuntime.jsx("b", { style: { color: "var(--foam)" }, children: y.out.toLocaleString() })] }),
                   jsxRuntime.jsxs("span", { children: ["calls ", jsxRuntime.jsx("b", { style: { color: "var(--foam)" }, children: y.calls })] }),
                   jsxRuntime.jsxs("span", { children: ["hit-rate ", jsxRuntime.jsxs("b", { style: { color: "var(--foam)" }, children: [$l, "%"] })] }),
-                  jsxRuntime.jsxs("span", { style: { color: "var(--amber)", fontSize: 13 }, children: ["Σ ", fmtCost(y.cost)] }),
                   jsxRuntime.jsx("span", {
                     title: Ul.note,
                     style: {
@@ -5200,9 +5935,51 @@ ${z.text}`,
                     },
                     children: Ul.inWindow ? "◐ peak 2x live" : Ul.warn ? "⚠ 2x in " + Ul.minsToPeak + " min" : "◑ off-peak",
                   }),
+                  palette &&
+                    jsxRuntime.jsxs("div", {
+                      style: { position: "fixed", inset: 0, background: "rgba(3,7,13,0.62)", zIndex: 60, display: "flex", alignItems: "flex-start", justifyContent: "center", paddingTop: "12vh" },
+                      onClick: () => setPalette(false),
+                      children: [
+                        jsxRuntime.jsxs("div", {
+                          style: { ...STYLES.card, width: "min(560px, 92vw)", background: "rgba(7,14,24,0.98)" },
+                          onClick: (ev2) => ev2.stopPropagation(),
+                          children: [
+                            jsxRuntime.jsx("input", {
+                              style: { ...STYLES.input, width: "100%" },
+                              placeholder: "⌘K palette — type to filter an action, Enter runs the first",
+                              autoFocus: true,
+                              value: palQuery,
+                              onChange: (h2) => setPalQuery(h2.target.value),
+                              onKeyDown: (h2) => {
+                                if (h2.key === "Enter") {
+                                  const list2 = paletteActions().filter((a2) => !palQuery || a2.label.toLowerCase().includes(palQuery.toLowerCase()));
+                                  if (list2[0]) {
+                                    list2[0].run();
+                                    setPalette(false);
+                                  }
+                                }
+                              },
+                            }),
+                            jsxRuntime.jsx("div", {
+                              style: { marginTop: 8, display: "flex", flexDirection: "column", gap: 4, maxHeight: "52vh", overflow: "auto" },
+                              children: paletteActions()
+                                .filter((a2) => !palQuery || a2.label.toLowerCase().includes(palQuery.toLowerCase()))
+                                .slice(0, 10)
+                                .map((a2, i2) =>
+                                  jsxRuntime.jsx(
+                                    "button",
+                                    { style: { ...STYLES.ghostBtn, textAlign: "left" }, onClick: () => { a2.run(); setPalette(false); }, children: a2.label + (i2 === 0 ? "  ⏎" : "") },
+                                    i2,
+                                  ),
+                                ),
+                            }),
+                          ],
+                        }),
+                      ],
+                    }),
                 ],
               }),
-              jsxRuntime.jsxs("div", { style: STYLES.sonarFoot, children: [
+              jsxRuntime.jsxs("div", { style: lay.sonarFoot, children: [
                 jsxRuntime.jsx(Icon, { name: "wave", size: 14, strokeWidth: 1.4, color: "var(--kelp)" }),
                 "BUILT WITH DEEPSEEK · RUNS ON YOUR MACHINE",
               ] }),
@@ -5237,40 +6014,25 @@ details>summary::-webkit-details-marker{display:none}
 `,
   STYLES = {
     app: {
-      display: "grid",
-      gridTemplateColumns: "162px 1fr",
-      gridTemplateRows: "1fr 46px",
-      gridTemplateAreas: '"rail main" "sonar sonar"',
-      height: "100vh",
       background: "transparent",
       color: "var(--foam)",
       fontFamily: "system-ui, -apple-system, 'Segoe UI', sans-serif",
       fontSize: 14,
     },
-    brand: { display: "flex", gap: 9, alignItems: "center", padding: "4px 6px 2px" },
     wordmark: {
       fontFamily: "'Space Grotesk',sans-serif",
       fontWeight: 700,
-      fontSize: 21,
-      letterSpacing: "0.32em",
       color: "var(--foam)",
       lineHeight: 1.1,
     },
-    wordmarkSub: { fontSize: 8, letterSpacing: "0.2em", color: "var(--kelp)", marginTop: 2, whiteSpace: "nowrap" },
+    wordmarkSub: { color: "var(--kelp)" },
     railRule: {
-      height: 1,
-      margin: "12px 8px",
       background: "linear-gradient(90deg, rgba(79,216,235,0.45), rgba(79,216,235,0))",
     },
-    railRuleThin: { width: 46, height: 1, background: "var(--sonar)", opacity: 0.45, margin: "14px 8px 12px" },
-    powered: { fontSize: 10.5, color: "var(--kelp)", padding: "0 8px", whiteSpace: "nowrap" },
-    poweredName: { fontFamily: "'Space Grotesk',sans-serif", fontSize: 14, color: "#D3E9F4", letterSpacing: "0.04em" },
+    railRuleThin: { background: "var(--sonar)", opacity: 0.45 },
+    powered: { color: "var(--kelp)" },
+    poweredName: { fontFamily: "'Space Grotesk',sans-serif", color: "#D3E9F4" },
     rail: {
-      gridArea: "rail",
-      display: "flex",
-      flexDirection: "column",
-      gap: 6,
-      padding: "18px 10px 16px",
       background: "linear-gradient(180deg, rgba(5,11,20,0.62) 0%, rgba(5,11,20,0.38) 55%, rgba(5,11,20,0.55) 100%)",
       backdropFilter: "blur(11px)",
       borderRight: "1px solid rgba(79,216,235,0.14)",
@@ -5288,16 +6050,10 @@ details>summary::-webkit-details-marker{display:none}
       background: "transparent",
       border: "1px solid transparent",
       color: "#C4D4E0",
-      padding: "10px 12px",
       borderRadius: 10,
-      fontSize: 13.5,
       fontFamily: "'Space Grotesk',sans-serif",
       fontWeight: 500,
       position: "relative",
-      letterSpacing: "0.01em",
-      display: "flex",
-      alignItems: "center",
-      gap: 10,
       cursor: "pointer",
     },
     navBtnOn: {
@@ -5307,10 +6063,9 @@ details>summary::-webkit-details-marker{display:none}
       backdropFilter: "blur(8px)",
       boxShadow: "0 0 22px rgba(79,216,235,0.14)",
     },
-    railFoot: { display: "flex", flexDirection: "column", gap: 5, padding: "0 8px" },
-    tagline: { fontSize: 9, letterSpacing: "0.2em", color: "var(--sonar-dim)", whiteSpace: "nowrap" },
-    version: { fontSize: 10, letterSpacing: "0.14em", color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace" },
-    localStatus: { display: "flex", alignItems: "center", gap: 7, fontSize: 9.5, letterSpacing: "0.08em", color: "#A9BDCB", whiteSpace: "nowrap" },
+    tagline: { color: "var(--sonar-dim)" },
+    version: { color: "var(--kelp)", fontFamily: "'JetBrains Mono',monospace" },
+    localStatus: { color: "#A9BDCB" },
     statusDot: { width: 7, height: 7, borderRadius: "50%", background: "#3FB950", boxShadow: "0 0 9px rgba(63,185,80,0.85)" },
     dot: {
       position: "absolute",
@@ -5322,8 +6077,7 @@ details>summary::-webkit-details-marker{display:none}
       background: "var(--amber)",
       animation: "drift 1.8s infinite",
     },
-    main: { gridArea: "main", display: "flex", flexDirection: "column", overflow: "hidden" },
-    chatScroll: { flex: 1, overflowY: "auto", padding: "22px 26px" },
+    chatScroll: { flex: 1, overflowY: "auto" },
     hero: { paddingTop: "9vh", maxWidth: 720 },
     heroKicker: {
       fontFamily: "'JetBrains Mono',monospace",
@@ -5395,7 +6149,6 @@ details>summary::-webkit-details-marker{display:none}
       fontFamily: "'JetBrains Mono',monospace",
       letterSpacing: "0.06em",
     },
-    inputRow: { display: "flex", gap: 10, padding: "10px 22px 14px", alignItems: "stretch" },
     tray: {
       display: "flex",
       gap: 8,
@@ -5505,7 +6258,6 @@ details>summary::-webkit-details-marker{display:none}
       color: "#04121A",
       border: "none",
       borderRadius: 14,
-      padding: "0 26px",
       fontFamily: "'Space Grotesk',sans-serif",
       fontWeight: 700,
       fontSize: 14,
@@ -5642,32 +6394,17 @@ details>summary::-webkit-details-marker{display:none}
       fontStyle: "italic",
     },
     sonar: {
-      gridArea: "sonar",
-      display: "flex",
-      alignItems: "center",
-      gap: 16,
-      padding: "0 20px",
       borderTop: "1px solid rgba(79,216,235,0.16)",
       background: "rgba(4,9,16,0.78)",
       backdropFilter: "blur(10px)",
     },
-    sonarLabel: { display: "flex", alignItems: "center", gap: 10, minWidth: 158 },
     sonarLabelText: {
       fontFamily: "'Space Grotesk',sans-serif",
-      fontSize: 11,
-      letterSpacing: "0.18em",
       color: "#CFE0EA",
-      whiteSpace: "nowrap",
     },
     sonarFoot: {
-      display: "flex",
-      alignItems: "center",
-      gap: 8,
       fontFamily: "'JetBrains Mono',monospace",
-      fontSize: 9.5,
-      letterSpacing: "0.2em",
       color: "var(--kelp)",
-      whiteSpace: "nowrap",
     },
     sonarPing: {
       width: 8,
@@ -5678,12 +6415,9 @@ details>summary::-webkit-details-marker{display:none}
       animation: "ping 2.2s infinite",
     },
     sonarBarWrap: {
-      width: 190,
-      height: 7,
       background: "rgba(120,180,210,0.16)",
       borderRadius: 99,
       overflow: "hidden",
-      flexShrink: 0,
     },
     sonarBarHit: {
       height: "100%",
@@ -5693,15 +6427,225 @@ details>summary::-webkit-details-marker{display:none}
     },
     sonarNums: {
       display: "flex",
-      gap: 15,
       fontFamily: "'JetBrains Mono',monospace",
-      fontSize: 11,
       color: "var(--kelp)",
       whiteSpace: "nowrap",
       flex: 1,
       alignItems: "center",
     },
   };
+/* Three independent device verticals — phone, tablet, desktop. Every layout
+   value below is stated per device, so no device inherits a layout from
+   another and no width media query is needed. Colours, fonts and borders stay
+   in STYLES; grid placement, box metrics and rail internals live here.
+   Thresholds match this console's own window presets: phone 390, tablet 820,
+   desktop 1280. */
+function readDevice() {
+  const w = window.innerWidth;
+  return w < 768 ? "mobile" : w < 1100 ? "tablet" : "desktop";
+}
+function markDevice(d) {
+  if (document.documentElement.dataset.device !== d) document.documentElement.dataset.device = d;
+}
+function useDevice() {
+  const [device, setDevice] = React.useState(() => {
+    const d = readDevice();
+    markDevice(d);
+    return d;
+  });
+  React.useEffect(() => {
+    const onResize = () => {
+      const d = readDevice();
+      markDevice(d);
+      setDevice(d);
+    };
+    window.addEventListener("resize", onResize, { passive: true });
+    window.addEventListener("orientationchange", onResize, { passive: true });
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+    };
+  }, []);
+  return device;
+}
+markDevice(readDevice());
+const LAYOUTS = {
+  /* 1100px and wider — 162px rail beside the conversation, 46px live cost bar. */
+  desktop: {
+    app: {
+      display: "grid",
+      gridTemplateColumns: "162px 1fr",
+      gridTemplateRows: "1fr 46px",
+      gridTemplateAreas: '"rail main" "sonar sonar"',
+      height: "100vh",
+    },
+    rail: { gridArea: "rail", display: "flex", flexDirection: "column", gap: 6, padding: "18px 10px 16px" },
+    main: { gridArea: "main", display: "flex", flexDirection: "column", overflow: "hidden" },
+    content: { padding: "22px 26px" },
+    sonar: { gridArea: "sonar", display: "flex", alignItems: "center", gap: 16, padding: "0 20px" },
+    brand: { display: "flex", gap: 9, alignItems: "center", padding: "4px 6px 2px" },
+    wordmark: { fontSize: 21, letterSpacing: "0.32em" },
+    wordmarkSub: { fontSize: 8, letterSpacing: "0.2em", marginTop: 2, whiteSpace: "nowrap" },
+    railRule: { height: 1, margin: "12px 8px" },
+    railRuleThin: { width: 46, height: 1, margin: "14px 8px 12px" },
+    powered: { display: "block", fontSize: 10.5, padding: "0 8px", whiteSpace: "nowrap" },
+    poweredName: { fontSize: 14, letterSpacing: "0.04em" },
+    navBtn: { display: "flex", alignItems: "center", gap: 10, padding: "10px 12px", fontSize: 13.5, letterSpacing: "0.01em" },
+    railFoot: { display: "flex", flexDirection: "column", gap: 5, padding: "0 8px" },
+    tagline: { fontSize: 9, letterSpacing: "0.2em", whiteSpace: "nowrap" },
+    version: { fontSize: 10, letterSpacing: "0.14em" },
+    localStatus: { display: "flex", alignItems: "center", gap: 7, fontSize: 9.5, letterSpacing: "0.08em", whiteSpace: "nowrap" },
+    sonarLabel: { display: "flex", alignItems: "center", gap: 10, minWidth: 158 },
+    sonarLabelText: { display: "inline", fontSize: 11, letterSpacing: "0.18em", whiteSpace: "nowrap" },
+    sonarBarWrap: { width: 190, height: 7, flexShrink: 0 },
+    sonarNums: { gap: 15, fontSize: 11 },
+    sonarFoot: { display: "flex", alignItems: "center", gap: 8, fontSize: 9.5, letterSpacing: "0.2em", whiteSpace: "nowrap" },
+    fieldRow: { display: "flex", gap: 8, marginTop: 6 },
+    inputRow: { display: "flex", gap: 10, padding: "10px 22px 14px", alignItems: "stretch" },
+    sendBtn: { padding: "0 26px" },
+  },
+  /* 768–1099px — 132px rail with smaller type, tighter content, and a two-row
+     cost bar so the "built with" flourish still fits without dropping a number. */
+  tablet: {
+    app: {
+      display: "grid",
+      gridTemplateColumns: "132px 1fr",
+      gridTemplateRows: "1fr 62px",
+      gridTemplateAreas: '"rail main" "sonar sonar"',
+      height: "100vh",
+    },
+    rail: { gridArea: "rail", display: "flex", flexDirection: "column", gap: 5, padding: "14px 8px 12px" },
+    main: { gridArea: "main", display: "flex", flexDirection: "column", overflow: "hidden" },
+    content: { padding: "18px 16px" },
+    sonar: { gridArea: "sonar", display: "grid", gridTemplateColumns: "auto minmax(0,1fr)", gridTemplateRows: "auto auto", columnGap: 12, rowGap: 3, alignItems: "center", padding: "7px 15px" },
+    brand: { display: "flex", gap: 7, alignItems: "center", padding: "3px 4px 2px" },
+    wordmark: { fontSize: 17, letterSpacing: "0.24em" },
+    wordmarkSub: { fontSize: 7, letterSpacing: "0.14em", marginTop: 2, whiteSpace: "nowrap" },
+    railRule: { height: 1, margin: "10px 6px" },
+    railRuleThin: { width: 34, height: 1, margin: "11px 6px 9px" },
+    powered: { display: "block", fontSize: 9, padding: "0 6px", whiteSpace: "nowrap" },
+    poweredName: { fontSize: 12, letterSpacing: "0.03em" },
+    navBtn: { display: "flex", alignItems: "center", gap: 7, padding: "9px 8px", fontSize: 11.5, letterSpacing: "0.01em" },
+    railFoot: { display: "flex", flexDirection: "column", gap: 4, padding: "0 6px" },
+    tagline: { fontSize: 8, letterSpacing: "0.16em", whiteSpace: "nowrap" },
+    version: { fontSize: 9, letterSpacing: "0.12em" },
+    localStatus: { display: "flex", alignItems: "center", gap: 6, fontSize: 8.5, letterSpacing: "0.06em", whiteSpace: "nowrap" },
+    sonarLabel: { gridArea: "1 / 1 / 2 / 2", display: "flex", alignItems: "center", gap: 8 },
+    sonarLabelText: { display: "inline", fontSize: 10, letterSpacing: "0.14em", whiteSpace: "nowrap" },
+    sonarBarWrap: { gridArea: "1 / 2 / 2 / 3", width: "100%", height: 6, flexShrink: 0 },
+    sonarNums: { gridArea: "2 / 2 / 3 / 3", display: "flex", justifyContent: "flex-end", gap: 12, fontSize: 9.5 },
+    sonarFoot: { gridArea: "2 / 1 / 3 / 2", display: "flex", alignItems: "center", gap: 6, fontSize: 8.5, letterSpacing: "0.12em", whiteSpace: "nowrap" },
+    fieldRow: { display: "flex", gap: 8, marginTop: 6 },
+    inputRow: { display: "flex", gap: 10, padding: "10px 16px 12px", alignItems: "stretch" },
+    sendBtn: { padding: "0 22px" },
+  },
+  /* phone — one column; the rail leaves the grid and slides in as a drawer. */
+  mobile: {
+    app: {
+      display: "grid",
+      gridTemplateColumns: "1fr",
+      gridTemplateRows: "1fr 44px",
+      gridTemplateAreas: '"main" "sonar"',
+      height: "100vh",
+    },
+    rail: {
+      gridArea: "auto",
+      position: "fixed",
+      top: 0,
+      left: 0,
+      bottom: 0,
+      width: 262,
+      zIndex: 60,
+      display: "flex",
+      flexDirection: "column",
+      gap: 6,
+      padding: "58px 10px 14px",
+      overflowY: "auto",
+      transform: "translateX(-100%)",
+      visibility: "hidden",
+      transition: "transform .24s ease, visibility 0s linear .24s",
+    },
+    railOpen: {
+      transform: "translateX(0)",
+      visibility: "visible",
+      transition: "transform .24s ease",
+    },
+    main: { gridArea: "main", display: "flex", flexDirection: "column", overflow: "hidden", paddingTop: 48 },
+    content: { padding: "14px 12px" },
+    sonar: { gridArea: "sonar", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "2px 8px", padding: "4px 12px" },
+    brand: { display: "flex", gap: 9, alignItems: "center", padding: "4px 6px 2px" },
+    wordmark: { fontSize: 19, letterSpacing: "0.28em" },
+    wordmarkSub: { fontSize: 8, letterSpacing: "0.18em", marginTop: 2, whiteSpace: "nowrap" },
+    railRule: { height: 1, margin: "12px 8px" },
+    railRuleThin: { width: 40, height: 1, margin: "14px 8px 12px" },
+    powered: { display: "block", fontSize: 10, padding: "0 8px", whiteSpace: "nowrap" },
+    poweredName: { fontSize: 13.5, letterSpacing: "0.04em" },
+    navBtn: { display: "flex", alignItems: "center", gap: 10, padding: "12px 12px", fontSize: 14, letterSpacing: "0.01em" },
+    railFoot: { display: "flex", flexDirection: "column", gap: 5, padding: "0 8px" },
+    tagline: { fontSize: 9, letterSpacing: "0.2em", whiteSpace: "nowrap" },
+    version: { fontSize: 10, letterSpacing: "0.14em" },
+    localStatus: { display: "flex", alignItems: "center", gap: 7, fontSize: 9.5, letterSpacing: "0.08em", whiteSpace: "nowrap" },
+    sonarLabel: { display: "flex", alignItems: "center", gap: 6, minWidth: 0 },
+    sonarLabelText: { display: "none" },
+    sonarBarWrap: { width: "auto", height: 6, flex: 1 },
+    sonarNums: { gap: 7, fontSize: 9, flexBasis: "100%" },
+    sonarFoot: { display: "none" },
+    fieldRow: { display: "grid", gridTemplateColumns: "1fr", gap: 8, marginTop: 6 },
+    inputRow: { display: "flex", flexWrap: "wrap", gap: 8, padding: "8px 12px 10px", alignItems: "stretch" },
+    sendBtn: { padding: "12px 0", flexBasis: "100%", width: "100%" },
+    navToggle: {
+      position: "fixed",
+      top: 10,
+      left: 10,
+      zIndex: 70,
+      width: 38,
+      height: 38,
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      fontSize: 15,
+      lineHeight: 1,
+      borderRadius: 10,
+      border: "1px solid rgba(79,216,235,0.38)",
+      background: "rgba(6,14,26,0.84)",
+      color: "var(--foam)",
+      backdropFilter: "blur(10px)",
+    },
+    scrim: { position: "fixed", top: 0, left: 0, right: 0, bottom: 0, zIndex: 55, background: "rgba(3,8,16,0.62)" },
+  },
+};
+/* Merges the chosen vertical's layout over the shared visual styling. The
+   layout always wins, so one device's numbers can never leak into another's. */
+function layoutFor(device, navOpen) {
+  const d = LAYOUTS[device] || LAYOUTS.desktop;
+  const merge = (key) => ({ ...STYLES[key], ...d[key] });
+  return {
+    app: merge("app"),
+    rail: { ...merge("rail"), ...(device === "mobile" && navOpen ? d.railOpen : null) },
+    main: merge("main"),
+    content: { ...STYLES.chatScroll, ...d.content },
+    sonar: merge("sonar"),
+    brand: merge("brand"),
+    wordmark: merge("wordmark"),
+    wordmarkSub: merge("wordmarkSub"),
+    railRule: merge("railRule"),
+    railRuleThin: merge("railRuleThin"),
+    powered: merge("powered"),
+    poweredName: merge("poweredName"),
+    navBtn: merge("navBtn"),
+    railFoot: merge("railFoot"),
+    tagline: merge("tagline"),
+    version: merge("version"),
+    localStatus: merge("localStatus"),
+    sonarLabel: merge("sonarLabel"),
+    sonarLabelText: merge("sonarLabelText"),
+    sonarBarWrap: merge("sonarBarWrap"),
+    sonarNums: merge("sonarNums"),
+    sonarFoot: merge("sonarFoot"),
+    inputRow: merge("inputRow"),
+    sendBtn: merge("sendBtn"),
+  };
+}
 document.documentElement.classList.add("abyss-art");
 document.body.classList.add("abyss-art");
 document.body.style.margin = "0";

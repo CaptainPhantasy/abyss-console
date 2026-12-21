@@ -69,6 +69,8 @@ const MAX_READ = 8 * 1024 * 1024; /* 8 MB of text per file, by default */
 const IDLE_EXIT = Number(flag("--idle-exit", process.env.ABYSS_IDLE_EXIT || 0)); /* seconds, 0 = never */
 let lastHeard = Date.now();
 let busy = 0;
+let quitDeadline = 0; /* set by /quit; a page reload cancels it before it fires */
+let lastPageServe = 0; /* when the page itself was last served — tells a reload from a close */
 
 /* ------------------------------------------------------------------ the room */
 class RoomLink {
@@ -257,6 +259,19 @@ function safePath(p) {
 }
 
 function walk(root, limit = 4000) {
+  /* what the project's own .gitignore would not commit, the walk does not index */
+  const rules = [];
+  try {
+    for (const raw of readFileSync(join(root, ".gitignore"), "utf8").split("\n")) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#") || line.startsWith("!")) continue;
+      const p = line.replace(/\/+$/, "");
+      const esc = p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+      const re = p.includes("*") ? new RegExp("^" + esc + "$") : null;
+      rules.push(re ? (rel, name) => re.test(name) || re.test(rel) : (rel, name) => name === p || rel === p || rel.startsWith(p + "/"));
+    }
+  } catch {}
+  const ignored = (rel, name) => rules.some((f) => f(rel, name));
   const out = [];
   const stack = [root];
   while (stack.length && out.length < limit) {
@@ -270,6 +285,7 @@ function walk(root, limit = 4000) {
     for (const e of entries) {
       if (e.name.startsWith(".DS_Store")) continue;
       const full = join(dir, e.name);
+      if (rules.length && ignored(full.slice(root.length + 1), e.name)) continue;
       if (e.isDirectory()) {
         if (SKIP_DIRS.has(e.name)) continue;
         stack.push(full);
@@ -288,7 +304,7 @@ function walk(root, limit = 4000) {
             : IMAGE_EXT.has(e2)
               ? "image"
               : "other";
-        out.push({ path: full, size: st.size, text: kind === "text", kind });
+        out.push({ path: full, size: st.size, mtime: st.mtimeMs, text: kind === "text", kind });
         if (out.length >= limit) break;
       }
     }
@@ -567,38 +583,97 @@ function parsePatch(text) {
   return files;
 }
 
-function applyHunks(before, hunks) {
+/* Does this hunk fit at this line? Exact first; trim:true also forgives trailing
+   whitespace on the context and removed lines. Added lines never constrain a fit. */
+function hunkMatchAt(src, at, lines, { trim = false } = {}) {
+  let c = at;
+  for (const line of lines) {
+    const kind = line[0];
+    if (kind === "+") continue;
+    const text = line.slice(1);
+    const here = src[c];
+    if (here === undefined) return false;
+    if (here === text) {
+      c++;
+      continue;
+    }
+    if (trim && String(here).replace(/\s+$/, "") === text.replace(/\s+$/, "")) {
+      c++;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function applyHunks(before, hunks, fuzz = 8) {
   const src = before.split("\n");
   const out = [];
   let cursor = 0;
   const report = [];
   for (const hunk of hunks) {
-    const start = Math.max(0, hunk.from - 1);
-    while (cursor < start && cursor < src.length) out.push(src[cursor++]);
-    let ok = true;
-    const taken = [];
-    for (const line of hunk.lines) {
-      const kind = line[0];
-      const text = line.slice(1);
-      if (kind === " " || kind === "-") {
-        if (src[cursor] !== text) {
-          ok = false;
-          break;
+    const want = Math.max(0, hunk.from - 1);
+    const noContext = !hunk.lines.some((l) => l[0] === " " || l[0] === "-");
+    let start = -1;
+    let how = "exact";
+    if (want >= cursor && want <= src.length && hunkMatchAt(src, want, hunk.lines)) start = want;
+    if (start === -1) {
+      for (let off = 1; off <= fuzz && start === -1; off++) {
+        for (const at2 of [want - off, want + off]) {
+          if (at2 >= cursor && at2 <= src.length && hunkMatchAt(src, at2, hunk.lines)) {
+            start = at2;
+            how = "moved " + (at2 < want ? "up" : "down") + " " + Math.abs(at2 - want) + " line(s)";
+            break;
+          }
         }
-        taken.push(src[cursor]);
-        cursor++;
-        if (kind === " ") out.push(text);
-      } else if (kind === "+") {
-        out.push(text);
       }
     }
-    if (!ok) {
-      /* put back whatever this hunk consumed and report it as a conflict */
-      cursor -= taken.length;
-      report.push({ from: hunk.from, conflict: true, expected: hunk.lines.filter((l) => l[0] === " " || l[0] === "-").map((l) => l.slice(1)).slice(0, 3) });
-    } else {
-      report.push({ from: hunk.from, conflict: false, added: hunk.lines.filter((l) => l[0] === "+").length, removed: hunk.lines.filter((l) => l[0] === "-").length });
+    if (start === -1) {
+      for (let off = 0; off <= fuzz && start === -1; off++) {
+        for (const at2 of [want - off, want + off]) {
+          if (at2 >= cursor && at2 <= src.length && hunkMatchAt(src, at2, hunk.lines, { trim: true })) {
+            start = at2;
+            how = "whitespace-tolerant" + (off ? ", " + off + " line(s) off" : "");
+            break;
+          }
+        }
+      }
     }
+    if (start === -1 && noContext) {
+      start = Math.max(cursor, Math.min(want, src.length));
+      how = "pure insert";
+    }
+    if (start === -1) {
+      /* never force a hunk: report where it should have gone and what is there instead */
+      report.push({
+        from: hunk.from,
+        conflict: true,
+        why: "no exact or nearby match within " + fuzz + " line(s)",
+        expected: hunk.lines.filter((l) => l[0] === " " || l[0] === "-").map((l) => l.slice(1)).slice(0, 3),
+        found: src.slice(want, want + 3).map((l) => (l === undefined ? "(end of file)" : l)),
+      });
+      continue;
+    }
+    while (cursor < start && cursor < src.length) out.push(src[cursor++]);
+    for (const line of hunk.lines) {
+      const kind = line[0];
+      if (kind === " ") {
+        out.push(src[cursor]);
+        cursor++;
+      } else if (kind === "-") {
+        cursor++;
+      } else {
+        out.push(line.slice(1));
+      }
+    }
+    report.push({
+      from: hunk.from,
+      conflict: false,
+      at: start + 1,
+      how,
+      added: hunk.lines.filter((l) => l[0] === "+").length,
+      removed: hunk.lines.filter((l) => l[0] === "-").length,
+    });
   }
   while (cursor < src.length) out.push(src[cursor++]);
   return { text: out.join("\n"), report };
@@ -723,6 +798,8 @@ const server = createServer(async (req, res) => {
     const tokenScript = "<script>window.__ABYSS_TOKEN=" + JSON.stringify(HELPER_TOKEN) + ";</script>";
     let html = readFileSync(PAGE, "utf8");
     html = html.includes("<head>") ? html.replace("<head>", "<head>" + tokenScript) : tokenScript + html;
+    lastPageServe = Date.now();
+    quitDeadline = 0; /* the page (re)loaded — a pending quit was a reload, not a close */
     res.writeHead(200, { ...CORS, "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store", "content-security-policy": "frame-ancestors 'none'",
       "x-frame-options": "DENY", "cross-origin-resource-policy": "same-origin" });
@@ -730,10 +807,19 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  /* The tab may be closing, or it may be reloading: a reload fetches the page around the same
+     moment this beacon fires, and the two race. A quit that lands within a second of a page
+     load is a reload and is ignored; otherwise the helper waits two more seconds, and a page
+     load in that window cancels it outright. Only a close with no page load stops the helper. */
   if (url.pathname === "/quit") {
     json(res, 200, { ok: true, quitting: true });
+    if (Date.now() - lastPageServe < 1000) {
+      logRun("quit-ignored", "the page had just (re)loaded");
+      return;
+    }
     logRun("quit-requested", "by the page");
-    setTimeout(() => bye(), 50);
+    quitDeadline = Date.now() + 2000;
+    setTimeout(() => { if (quitDeadline && Date.now() >= quitDeadline) bye(); }, 2100);
     return;
   }
 
@@ -1038,6 +1124,111 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  /* ------------------------------------------------------------------- git */
+  /* Read-only facts plus explicit stage and commit; the page asks before the writes. */
+  const gitRootOf = (requested) => {
+    const p2 = safePath(requested || HOME);
+    try {
+      return execFileSync("git", ["-C", p2, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5000, maxBuffer: 1 << 20 }).trim();
+    } catch {
+      return "";
+    }
+  };
+  const runGit = (repo, args, timeout = 20000) =>
+    execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", timeout, maxBuffer: 8 << 20 });
+
+  if (url.pathname === "/git/status") {
+    const gitRoot = gitRootOf(url.searchParams.get("path"));
+    if (!gitRoot) { json(res, 200, { ok: false, error: "that folder is not inside a git work tree" }); return; }
+    let branch = "";
+    let head = "";
+    try {
+      branch = runGit(gitRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5000).trim();
+      head = runGit(gitRoot, ["rev-parse", "--short", "HEAD"], 5000).trim();
+    } catch {
+      branch = "(no commits yet)";
+    }
+    let changed = [];
+    try {
+      changed = runGit(gitRoot, ["status", "--porcelain=v1"], 10000)
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => ({ xy: line.slice(0, 2), path: line.slice(3).trim() }));
+    } catch {}
+    json(res, 200, { ok: true, root: gitRoot, branch, head, changed, clean: changed.length === 0 });
+    return;
+  }
+
+  if (url.pathname === "/git/diff") {
+    const gitRoot = gitRootOf(url.searchParams.get("path"));
+    if (!gitRoot) { json(res, 200, { ok: false, error: "that folder is not inside a git work tree" }); return; }
+    const file = url.searchParams.get("file") || "";
+    const staged = url.searchParams.get("staged") === "1";
+    const args = staged ? ["diff", "--cached", "--no-color"] : ["diff", "HEAD", "--no-color"];
+    if (file) args.push("--", file);
+    let text = "";
+    try {
+      text = runGit(gitRoot, args);
+    } catch (err) {
+      text = String(err.stdout || "");
+      if (!text) {
+        /* a repo with no commits yet has no HEAD to diff against */
+        const fallback = staged ? ["diff", "--cached", "--no-color"] : ["diff", "--no-color"];
+        if (file) fallback.push("--", file);
+        try { text = runGit(gitRoot, fallback); } catch (err2) { text = String(err2.stdout || ""); }
+      }
+    }
+    const cut = 200000;
+    const truncated = text.length > cut;
+    json(res, 200, {
+      ok: true,
+      root: gitRoot,
+      file: file || "(everything)",
+      staged,
+      text: truncated ? text.slice(0, cut) + "\n…[diff cut at " + cut + " characters]" : text,
+      truncated,
+    });
+    return;
+  }
+
+  if (url.pathname === "/git/stage" && req.method === "POST") {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || "{}"); } catch {}
+    if (body.confirm !== true) { json(res, 403, { error: "staging changes the repo's state — send confirm: true; the page asks first" }); return; }
+    const gitRoot = gitRootOf(body.path);
+    if (!gitRoot) { json(res, 200, { ok: false, error: "that folder is not inside a git work tree" }); return; }
+    const files = Array.isArray(body.files) && body.files.length ? body.files.map(String) : [];
+    try {
+      runGit(gitRoot, files.length ? ["add", "--", ...files] : ["add", "-A"], 30000);
+    } catch (err) {
+      json(res, 200, { ok: false, error: String(err.stderr || err.stdout || err.message || err).slice(0, 300) });
+      return;
+    }
+    logRun("git-stage", (files.length ? files.join(" ") : "-A").slice(0, 120));
+    json(res, 200, { ok: true, root: gitRoot, staged: files.length ? files : ["-A"] });
+    return;
+  }
+
+  if (url.pathname === "/git/commit" && req.method === "POST") {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || "{}"); } catch {}
+    if (body.confirm !== true) { json(res, 403, { error: "a commit is a real change — send confirm: true; the page asks first" }); return; }
+    const message = String(body.message || "").trim();
+    if (!message) { json(res, 400, { error: "a commit needs { message }" }); return; }
+    const gitRoot = gitRootOf(body.path);
+    if (!gitRoot) { json(res, 200, { ok: false, error: "that folder is not inside a git work tree" }); return; }
+    try {
+      const out = runGit(gitRoot, ["commit", "-m", message], 60000);
+      let hash = "";
+      try { hash = runGit(gitRoot, ["rev-parse", "--short", "HEAD"], 5000).trim(); } catch {}
+      logRun("git-commit", (hash + " " + message).slice(0, 120));
+      json(res, 200, { ok: true, root: gitRoot, hash, output: out.slice(0, 2000) });
+    } catch (err) {
+      json(res, 200, { ok: false, error: String(err.stderr || err.stdout || err.message || err).slice(0, 400) });
+    }
+    return;
+  }
+
   /* several files at once, for when the model asks for a few by path */
   if (url.pathname === "/fs/many") {
     const pathsParam = url.searchParams.get("paths") || "";
@@ -1146,20 +1337,24 @@ const server = createServer(async (req, res) => {
     const root = safePath(url.searchParams.get("path") || HOME);
     const limit = Math.min(Number(url.searchParams.get("limit") || 4000), 20000);
     const files = walk(root, limit);
+    const shown = files.slice(0, Math.min(limit, 2000));
     json(res, 200, {
       root,
       count: files.length,
+      shownCount: shown.length,
+      truncated: shown.length < files.length || files.length >= limit,
+      newest: files.reduce((a, f) => Math.max(a, f.mtime || 0), 0),
       textFiles: files.filter((f) => f.text).length,
       bytes: files.reduce((a, f) => a + f.size, 0),
-      files: files.slice(0, Math.min(limit, 2000)),
+      files: shown,
     });
     return;
   }
 
   if (url.pathname === "/fs/read") {
     const p = safePath(url.searchParams.get("path") || "");
-    if (!p.startsWith(HOME) && !p.startsWith("/Volumes")) {
-      json(res, 403, { error: "that path is outside this machine's home folder and the Storage drives" });
+    if (!p.startsWith(HOME) && !p.startsWith("/Volumes") && !p.startsWith("/tmp") && !p.startsWith("/private")) {
+      json(res, 403, { error: "that path is outside this machine's home folder, /tmp and the Storage drives" });
       return;
     }
     try {

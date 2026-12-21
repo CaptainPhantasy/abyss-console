@@ -112,3 +112,27 @@ test("writing outside home, /tmp and the storage drives is refused", async () =>
   assert.equal(r.status, 422);
   assert.match(r.body.error, /outside/);
 });
+
+test("a cut listing says it was cut", async () => {
+  for (let i = 0; i < 8; i++) writeFileSync(join(LAB, "many-" + i + ".txt"), "x\n");
+  const t = await get("/fs/tree?limit=5&path=" + encodeURIComponent(LAB));
+  assert.equal(t.status, 200);
+  assert.equal(t.body.files.length, 5, "the walk respected its cap");
+  assert.equal(t.body.truncated, true, "and the reply says the listing is not everything");
+  assert.equal(t.body.shownCount, 5);
+});
+
+test("the project's own .gitignore is respected", async () => {
+  const G = join(LAB, "gitsem");
+  mkdirSync(G, { recursive: true });
+  writeFileSync(join(G, ".gitignore"), "ignored-dir/\n*.log\n");
+  writeFileSync(join(G, "keep.txt"), "keep\n");
+  writeFileSync(join(G, "skip.log"), "skip\n");
+  mkdirSync(join(G, "ignored-dir"), { recursive: true });
+  writeFileSync(join(G, "ignored-dir", "x.txt"), "x\n");
+  const t = await get("/fs/tree?path=" + encodeURIComponent(G));
+  const names = t.body.files.map((f) => f.path.split("/").pop());
+  assert.ok(names.includes("keep.txt"), "a kept file is there: " + names.join(","));
+  assert.ok(!names.includes("skip.log"), "*.log is ignored");
+  assert.ok(!names.includes("x.txt"), "ignored-dir/ is ignored");
+});
